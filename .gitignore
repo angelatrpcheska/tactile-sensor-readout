@@ -86,3 +86,6 @@ session_config.json
 .vscode/
 .idea/
 
+# Other
+firmware_reference/
+
