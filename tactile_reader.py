@@ -1,8 +1,10 @@
-"""Single-sensor tactile packet acquisition and continuous timed captures.
+"""Tactile packet acquisition and continuous timed captures.
 
-The default stream is AA55 + uint32 counter + packed 12-bit ADCs + CRC16,
-with 584 bytes per 12x32 frame. Callers open the serial port and explicitly
-start and stop the receiver; importing this module starts no acquisition.
+The default single-sensor stream has 584 bytes per 12x32 frame. Explicit
+protocol="dual" selection reads 1160-byte paired frames. Both use AA55,
+a uint32 counter, packed 12-bit ADCs and CRC16; sync bytes do not identify
+the protocol. Callers open the serial port and explicitly start and stop
+the receiver; importing this module starts no acquisition.
 """
 
 import binascii
@@ -31,6 +33,20 @@ class PacketFormatError(Exception):
 
 
 class TactilePacketReader:
+    """Decode all valid packets using an explicitly selected wire protocol.
+
+    The default "single" protocol preserves the existing configurable decoder
+    and its (rows, cols) output. The "dual" firmware protocol requires 12x32
+    packed12 samples per sensor, a six-byte header and two-byte CRC. Its
+    output is (2, 12, 32), with LEFT at index 0 and RIGHT at index 1.
+
+    Both outputs are contiguous uint16 arrays. flip_lr mirrors columns within
+    each sensor, matching the existing single-sensor acquisition orientation;
+    flip_lr=False preserves logical column indices. The dual viewer instead
+    keeps raw (2, 32, 12) scan arrays, so its representation differs here.
+    read_available_frames() returns every valid frame and counter in order.
+    """
+
     def __init__(
         self,
         ser: serial.Serial,
@@ -42,6 +58,8 @@ class TactilePacketReader:
         order: str = "col-major",
         flip_lr: bool = True,
         adc_max: int = DEFAULT_ADC_MAX,
+        *,
+        protocol: str = "single",
     ):
         self.ser = ser
         self.rows = int(rows)
@@ -52,8 +70,11 @@ class TactilePacketReader:
         self.order = str(order)
         self.flip_lr = bool(flip_lr)
         self.adc_max = int(adc_max)
+        self.protocol = str(protocol)
         self.rxbuf = bytearray()
 
+        if self.protocol not in ("single", "dual"):
+            raise ValueError("protocol must be 'single' or 'dual'")
         if self.header_size < 6:
             raise ValueError("header_size must be at least 6: AA55 + uint32 frame counter")
         if self.crc_size not in (0, 2):
@@ -63,7 +84,18 @@ class TactilePacketReader:
         if self.order not in ("col-major", "row-major"):
             raise ValueError("order must be col-major or row-major")
 
-        self.num_values = self.rows * self.cols
+        if self.protocol == "dual" and (
+            self.rows != 12 or self.cols != 32 or self.header_size != 6
+            or self.crc_size != 2 or self.payload_format != "packed12"
+            or self.order != "col-major"
+        ):
+            raise ValueError(
+                "dual protocol requires rows=12, cols=32, header_size=6, "
+                "crc_size=2, payload_format='packed12' and order='col-major'"
+            )
+
+        self.num_sensors = 2 if self.protocol == "dual" else 1
+        self.num_values = self.num_sensors * self.rows * self.cols
         if self.payload_format == "packed12":
             if self.num_values % 2 != 0:
                 raise ValueError("packed12 requires an even number of ADC values")
@@ -150,13 +182,19 @@ class TactilePacketReader:
         return values
 
     def _values_to_matrix(self, values: np.ndarray) -> np.ndarray:
-        if self.order == "col-major":
-            frame = values.reshape((self.cols, self.rows)).T
+        if self.protocol == "dual":
+            # Firmware serializes complete LEFT then RIGHT column-major blocks.
+            frame = values.reshape((2, self.cols, self.rows)).transpose(0, 2, 1)
+            if self.flip_lr:
+                frame = np.flip(frame, axis=2)
         else:
-            frame = values.reshape((self.rows, self.cols))
+            if self.order == "col-major":
+                frame = values.reshape((self.cols, self.rows)).T
+            else:
+                frame = values.reshape((self.rows, self.cols))
 
-        if self.flip_lr:
-            frame = np.fliplr(frame)
+            if self.flip_lr:
+                frame = np.fliplr(frame)
 
         # uint16 preserves the 12-bit ADC values at half the float32 storage cost.
         return np.ascontiguousarray(frame, dtype=np.uint16)
