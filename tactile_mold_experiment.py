@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Record repeatable tactile mold measurements at full USB frame rate.
 
-Keep this script beside check_tactile_noise.py, which supplies the continuous
-CRC-checked 12-bit receiver. The live viewer instead discards intermediate
+Acquisition uses tactile_reader.py; check_tactile_noise.py supplies the JSON
+metadata helper. The live viewer instead discards intermediate
 frames to keep the display responsive.
 
 For each independent placement, record in order:
@@ -43,17 +43,17 @@ import numpy as np
 import serial
 
 try:
-    from check_tactile_noise import (
+    from tactile_reader import (
         TactilePacketReader,
         ContinuousReceiver,
         discard_fresh_frames,
         capture_frames,
-        json_safe,
     )
+    from check_tactile_noise import json_safe
 except ImportError as exc:
     raise SystemExit(
-        "Could not import check_tactile_noise.py. Place this file in the same "
-        "folder as the tested check_tactile_noise.py and run it there. "
+        "Could not import tactile helpers. Place this file in the same folder "
+        "as tactile_reader.py and check_tactile_noise.py and run it there. "
         f"Underlying error: {exc}"
     )
 
