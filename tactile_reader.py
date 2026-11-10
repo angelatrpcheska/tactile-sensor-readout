@@ -278,6 +278,13 @@ def stats_delta(after: Dict[str, int], before: Dict[str, int]) -> Dict[str, int]
 class ContinuousReceiver:
     """Single serial owner with receiver-acknowledged DISCARD/RECORD boundaries.
 
+    Pass a configured TactilePacketReader, or use from_serial() to select the
+    protocol explicitly. Recording retains every valid frame or paired frame
+    in order. Completed captures contain uint16 arrays shaped (N, rows, cols)
+    for single acquisition or (N, 2, 12, 32) for dual acquisition, with LEFT at
+    sensor index 0 and RIGHT at index 1. Counters remain uint32 in stats.
+    Frame counts and rates refer to packets, or complete pairs in dual mode.
+
     Mode changes happen between fully handled batches. Receipt is completion
     in a host read; a partial packet completed after RECORD starts is eligible.
     Both switches preserve RX bytes and lifetime diagnostics.
@@ -310,6 +317,28 @@ class ContinuousReceiver:
         self._lifetime_counter_skips = 0
         self._lifetime_counter_discontinuities = 0
         self._published_stats = reader.snapshot_stats()
+
+    @classmethod
+    def from_serial(
+        cls,
+        ser: serial.Serial,
+        *,
+        protocol: str = "single",
+        rows: int = DEFAULT_ROWS,
+        cols: int = DEFAULT_COLS,
+        **reader_options: Any,
+    ) -> "ContinuousReceiver":
+        """Configure acquisition on a caller-owned serial port without starting it.
+
+        protocol is "single" by default, or "dual" for complete LEFT/RIGHT
+        pairs. Remaining options, including flip_lr, are passed unchanged to
+        TactilePacketReader. The caller starts/stops the receiver and closes
+        the port after stopping it.
+        """
+        reader = TactilePacketReader(
+            ser, rows=rows, cols=cols, protocol=protocol, **reader_options,
+        )
+        return cls(reader)
 
     @property
     def mode(self) -> str:
