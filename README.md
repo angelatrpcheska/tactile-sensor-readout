@@ -113,6 +113,47 @@ These results were obtained from a physical sensor measurement and describe
 performance under the tested conditions. The automated tests use simulated
 serial communication and do not independently verify hardware performance.
 
+## Unified interactive viewer
+
+The new `view_tactile.py` uses `ContinuousReceiver` for acquisition and
+`tactile_visualization.py` for rendering. The original viewers remain unchanged
+as references until the new application has been validated on hardware.
+
+```sh
+python view_tactile.py --port PORT --protocol single
+python view_tactile.py --port PORT --protocol dual --sensor both
+python view_tactile.py --port PORT --protocol dual --sensor right
+```
+
+Protocol selection defaults to `single`; `--sensor` applies only to dual mode.
+Keys `1`, `2`, and `3` select LEFT, RIGHT, and BOTH without reopening USB.
+Keys `b`, `r`, `s`, and `q` recalibrate, toggle raw/delta, save, and quit.
+Single mode assigns no physical finger identity. Both dual sensors participate
+in calibration and shared dynamic color scaling even when one panel is hidden.
+
+The default baseline is a median of 180 fresh preview frames, as in the original
+viewers. The GUI refresh cap is 60 Hz; `--display_hz 0` removes it. Neither this
+option nor sensor selection changes firmware acquisition timing. `--show_adc`,
+`--show_header`, `--dynamic`, `--no_baseline`, and `--no_display` remain available.
+
+Coordinates are explicit: the receiver already maps firmware taxel `[column c,
+row r]` to mirrored `[row r, column 31-c]`. Single rendering uses that matrix
+directly; dual rendering rotates once counterclockwise, placing the taxel at
+screen `[row c, column r]`. LEFT and RIGHT retain sensor indices 0 and 1.
+
+Snapshots retain the three original fixed-scale PNG views and add numerical
+`tactile_data.npz` in single mode too. Dual numerical arrays include both sensors
+regardless of panel selection. For compatibility with the original dual viewer,
+`raw`, `baseline`, and signed, unthresholded `delta` use firmware scan order:
+`(32,12)` for single and `(2,32,12)` for dual. NPZ metadata records protocol,
+selection, frame counter, local sequence and host receipt time. Receipt time is
+not physical sampling time. PNGs show the selected panels.
+
+Diagnostics distinguish valid received packet/pair rates, preview omissions,
+counter gaps, CRC/format errors, synchronization discards, timeouts and receipt
+age. Headless mode preserves the original protocol-specific calibration policy:
+single mode can calibrate, while dual mode only receives and reports diagnostics.
+
 ## Current sensor usage
 
 Replace `PORT` with the device's serial port, such as `/dev/ttyACM0`,
