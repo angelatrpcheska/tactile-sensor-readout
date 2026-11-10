@@ -8,10 +8,11 @@ the receiver; importing this module starts no acquisition.
 """
 
 import binascii
+from collections import deque
 import struct
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 import serial
@@ -30,6 +31,22 @@ class FrameTimeoutError(Exception):
 
 class PacketFormatError(Exception):
     pass
+
+
+class LatestFrame(NamedTuple):
+    """Consistent snapshot with caller-owned, writable uint16 frame data.
+
+    host_received_at uses time.perf_counter() and identifies completion of the
+    host read that completed this packet, not MCU sampling or parsing time.
+    Packets completed by the same read share that timestamp. Zero indicates
+    untracked bytes inserted directly into the parser buffer. sequence counts
+    valid packets locally to this receiver, independently of the MCU counter.
+    """
+
+    frame: np.ndarray
+    counter: np.uint32
+    host_received_at: float
+    sequence: int
 
 
 class TactilePacketReader:
@@ -72,6 +89,9 @@ class TactilePacketReader:
         self.adc_max = int(adc_max)
         self.protocol = str(protocol)
         self.rxbuf = bytearray()
+        self._rxbuf_start_offset = 0
+        # Read boundaries cover only bytes still buffered, never frame history.
+        self._read_receipts = deque()
 
         if self.protocol not in ("single", "dual"):
             raise ValueError("protocol must be 'single' or 'dual'")
@@ -111,6 +131,8 @@ class TactilePacketReader:
         self.timeouts = 0
         self.last_batch_rxbuf_bytes = 0
         self.last_read_completed_at = 0.0
+        self.last_data_read_completed_at = 0.0
+        self.last_frame_received_at = 0.0
 
     def snapshot_stats(self) -> Dict[str, int]:
         return {
@@ -150,7 +172,17 @@ class TactilePacketReader:
         if not chunk:
             self.timeouts += 1
             raise FrameTimeoutError("Timeout while waiting for serial data")
+        if self.rxbuf and not self._read_receipts:
+            # Preserve decoding of directly injected bytes without inventing
+            # a receipt time for them when real serial data is appended.
+            self._read_receipts.append((self._rxbuf_start_offset + len(self.rxbuf), 0.0))
         self.rxbuf.extend(chunk)
+        # Empty reads still update last_read_completed_at for capture deadlines,
+        # but must not make previously buffered data appear newly received.
+        self.last_data_read_completed_at = self.last_read_completed_at
+        self._read_receipts.append((
+            self._rxbuf_start_offset + len(self.rxbuf), self.last_data_read_completed_at,
+        ))
         return True
 
     def _unpack_12bit_payload(self, payload: bytes) -> Optional[np.ndarray]:
@@ -204,6 +236,7 @@ class TactilePacketReader:
         frames = []
         counters = []
         offset = 0
+        last_valid_end = 0
         while max_frames is None or len(frames) < max_frames:
             sync_idx = self.rxbuf.find(SYNC, offset)
 
@@ -245,9 +278,20 @@ class TactilePacketReader:
             counter = struct.unpack("<I", counter_bytes)[0]
             frames.append(self._values_to_matrix(values))
             counters.append(counter)
+            last_valid_end = offset
 
+        if frames:
+            packet_end = self._rxbuf_start_offset + last_valid_end
+            while self._read_receipts and self._read_receipts[0][0] < packet_end:
+                self._read_receipts.popleft()
+            self.last_frame_received_at = (
+                self._read_receipts[0][1] if self._read_receipts else 0.0
+            )
         # Compact once per batch, avoiding repeated shifts of a large RX queue.
         del self.rxbuf[:offset]
+        self._rxbuf_start_offset += offset
+        while self._read_receipts and self._read_receipts[0][0] <= self._rxbuf_start_offset:
+            self._read_receipts.popleft()
         return frames, counters
 
     def read_frame(self) -> Tuple[np.ndarray, int]:
@@ -285,6 +329,9 @@ class ContinuousReceiver:
     sensor index 0 and RIGHT at index 1. Counters remain uint32 in stats.
     Frame counts and rates refer to packets, or complete pairs in dual mode.
 
+    get_latest_frame() is available during both DISCARD and RECORD. It retains
+    one decoded frame and returns a copy on request, independently of captures.
+
     Mode changes happen between fully handled batches. Receipt is completion
     in a host read; a partial packet completed after RECORD starts is eligible.
     Both switches preserve RX bytes and lifetime diagnostics.
@@ -317,6 +364,10 @@ class ContinuousReceiver:
         self._lifetime_counter_skips = 0
         self._lifetime_counter_discontinuities = 0
         self._published_stats = reader.snapshot_stats()
+        self._latest_frame = None
+        self._latest_counter = 0
+        self._latest_host_received_at = 0.0
+        self._latest_sequence = 0
 
     @classmethod
     def from_serial(
@@ -366,6 +417,35 @@ class ContinuousReceiver:
                 "lifetime_counter_skips": self._lifetime_counter_skips,
                 "lifetime_counter_discontinuities": self._lifetime_counter_discontinuities,
             }
+
+    def get_latest_frame(self, *, after_sequence: Optional[int] = None) -> Optional[LatestFrame]:
+        """Return a consistent copy of the newest valid frame without consuming it.
+
+        Return None until a valid packet arrives, or if no sequence newer than
+        after_sequence is available. Omit after_sequence to reread the current
+        snapshot. Compare time.perf_counter() with host_received_at to measure
+        host receipt age; sequence detects updates even across counter resets,
+        duplicates and uint32 wraparound. Capture boundaries do not reset it.
+
+        As with snapshot_stats(), the receiver must be running and worker
+        errors propagate to the caller. A concurrent update may publish a newer
+        frame while this snapshot is copied; its data and metadata still refer
+        to the same packet. No internal frame storage is exposed to callers.
+        """
+        with self._condition:
+            self._check_running_locked()
+            frame = self._latest_frame
+            if frame is None or (
+                after_sequence is not None and self._latest_sequence <= after_sequence
+            ):
+                return None
+            counter = self._latest_counter
+            host_received_at = self._latest_host_received_at
+            sequence = self._latest_sequence
+
+        # Decoded arrays are replaced, never mutated by the worker. Holding a
+        # local reference keeps this frame alive while copying outside the lock.
+        return LatestFrame(frame.copy(), np.uint32(counter), host_received_at, sequence)
 
     def wait_for_discarded_frames(self, n: int, timeout_s: float = 10.0) -> Dict[str, int]:
         """Wait for valid startup packets within a finite timeout."""
@@ -513,6 +593,12 @@ class ContinuousReceiver:
                 rxbuf_bytes = len(self.reader.rxbuf)
                 frames, counters = self.reader._parse_buffer()
                 with self._condition:
+                    if frames:
+                        # Reuse the decoded array; readers copy only on demand.
+                        self._latest_frame = frames[-1]
+                        self._latest_counter = counters[-1]
+                        self._latest_host_received_at = self.reader.last_frame_received_at
+                        self._latest_sequence += len(frames)
                     for counter in counters:
                         if self._last_counter is not None:
                             missing = (counter - self._last_counter - 1) & 0xFFFFFFFF
