@@ -3,7 +3,9 @@
 The default single-sensor stream has 584 bytes per 12x32 frame. Explicit
 protocol="dual" selection reads 1160-byte paired frames. Both use AA55,
 a uint32 counter, packed 12-bit ADCs and CRC16; sync bytes do not identify
-the protocol. Callers open the serial port and explicitly start and stop
+the protocol. With protocol="dual", wire_format="delta4" selects the
+nine-byte, variable-length full/delta header used by the compressed firmware.
+Callers open the serial port and explicitly start and stop
 the receiver; importing this module starts no acquisition.
 """
 
@@ -57,6 +59,13 @@ class TactilePacketReader:
     packed12 samples per sensor, a six-byte header and two-byte CRC. Its
     output is (2, 12, 32), with LEFT at index 0 and RIGHT at index 1.
 
+    wire_format="delta4" selects the dual compressed stream instead: AA55,
+    mode byte, uint32 packet counter, uint16 payload length, payload, CRC16.
+    Full payloads retain packed12; deltas use signed nibbles with 8 escaping
+    to an absolute 12-bit value. Header integers and CRC are little-endian;
+    delta nibbles are high-first. packet_size is the maximum in this mode.
+    Reference state follows every decoded packet, including DISCARD mode.
+
     Both outputs are contiguous uint16 arrays. flip_lr mirrors columns within
     each sensor, matching the existing single-sensor acquisition orientation;
     flip_lr=False preserves logical column indices. The dual viewer instead
@@ -69,7 +78,7 @@ class TactilePacketReader:
         ser: serial.Serial,
         rows: int,
         cols: int,
-        header_size: int = DEFAULT_HEADER_SIZE,
+        header_size: Optional[int] = None,
         crc_size: int = DEFAULT_CRC_SIZE,
         payload_format: str = "packed12",
         order: str = "col-major",
@@ -77,11 +86,15 @@ class TactilePacketReader:
         adc_max: int = DEFAULT_ADC_MAX,
         *,
         protocol: str = "single",
+        wire_format: str = "fixed",
     ):
         self.ser = ser
         self.rows = int(rows)
         self.cols = int(cols)
-        self.header_size = int(header_size)
+        self.wire_format = str(wire_format)
+        self.header_size = int(header_size) if header_size is not None else (
+            9 if self.wire_format == "delta4" else DEFAULT_HEADER_SIZE
+        )
         self.crc_size = int(crc_size)
         self.payload_format = str(payload_format)
         self.order = str(order)
@@ -95,6 +108,10 @@ class TactilePacketReader:
 
         if self.protocol not in ("single", "dual"):
             raise ValueError("protocol must be 'single' or 'dual'")
+        if self.wire_format not in ("fixed", "delta4"):
+            raise ValueError("wire_format must be 'fixed' or 'delta4'")
+        if self.wire_format == "delta4" and self.protocol != "dual":
+            raise ValueError("delta4 requires protocol='dual'")
         if self.header_size < 6:
             raise ValueError("header_size must be at least 6: AA55 + uint32 frame counter")
         if self.crc_size not in (0, 2):
@@ -104,13 +121,14 @@ class TactilePacketReader:
         if self.order not in ("col-major", "row-major"):
             raise ValueError("order must be col-major or row-major")
 
+        expected_header_size = 9 if self.wire_format == "delta4" else 6
         if self.protocol == "dual" and (
-            self.rows != 12 or self.cols != 32 or self.header_size != 6
+            self.rows != 12 or self.cols != 32 or self.header_size != expected_header_size
             or self.crc_size != 2 or self.payload_format != "packed12"
             or self.order != "col-major"
         ):
             raise ValueError(
-                "dual protocol requires rows=12, cols=32, header_size=6, "
+                f"dual protocol requires rows=12, cols=32, header_size={expected_header_size}, "
                 "crc_size=2, payload_format='packed12' and order='col-major'"
             )
 
@@ -124,6 +142,18 @@ class TactilePacketReader:
             self.payload_size = self.num_values * 2
 
         self.packet_size = self.header_size + self.payload_size + self.crc_size
+        # packet_size remains the maximum for compatibility with fixed readers.
+        self.max_packet_size = self.packet_size
+        self.min_packet_size = (
+            self.header_size + self.num_values // 2 + self.crc_size
+            if self.wire_format == "delta4" else self.packet_size
+        )
+        self._reference_values = None
+        self._reference_counter = None
+        self.full_frames = 0
+        self.delta_frames = 0
+        self.reference_misses = 0
+        self.packet_bytes = 0
 
         self.crc_errors = 0
         self.format_errors = 0
@@ -135,12 +165,18 @@ class TactilePacketReader:
         self.last_frame_received_at = 0.0
 
     def snapshot_stats(self) -> Dict[str, int]:
-        return {
+        stats = {
             "crc_errors": int(self.crc_errors),
             "format_errors": int(self.format_errors),
             "sync_bytes_discarded": int(self.sync_bytes_discarded),
             "timeouts": int(self.timeouts),
         }
+        if self.wire_format == "delta4":
+            stats.update(
+                full_frames=int(self.full_frames), delta_frames=int(self.delta_frames),
+                reference_misses=int(self.reference_misses), packet_bytes=int(self.packet_bytes),
+            )
+        return stats
 
     @staticmethod
     def crc16_ccitt_false(data: bytes) -> int:
@@ -231,6 +267,47 @@ class TactilePacketReader:
         # uint16 preserves the 12-bit ADC values at half the float32 storage cost.
         return np.ascontiguousarray(frame, dtype=np.uint16)
 
+    def _decode_delta_payload(self, payload: bytes) -> np.ndarray:
+        """Reconstruct scan-order ADCs without modifying the committed reference."""
+        raw = np.frombuffer(payload, dtype=np.uint8)
+        nibbles = np.empty(raw.size * 2, dtype=np.uint8)
+        nibbles[0::2] = raw >> 4
+        nibbles[1::2] = raw & 0x0F
+
+        if not np.any(nibbles == 8):
+            if nibbles.size != self.num_values:
+                raise PacketFormatError("wrong delta sample count")
+            deltas = nibbles.astype(np.int32)
+            deltas[deltas >= 9] -= 16
+            values = self._reference_values.astype(np.int32) + deltas
+            if int(values.min()) < 0 or int(values.max()) > self.adc_max:
+                raise PacketFormatError("delta ADC value outside range")
+            return values.astype(np.uint16)
+
+        # Python integer lists avoid NumPy scalar operations in the escape loop.
+        codes = nibbles.tolist()
+        values = self._reference_values.tolist()
+        cursor = 0
+        try:
+            for i in range(self.num_values):
+                code = codes[cursor]
+                cursor += 1
+                if code == 8:
+                    value = (codes[cursor] << 8) | (codes[cursor + 1] << 4) | codes[cursor + 2]
+                    cursor += 3
+                else:
+                    value = values[i] + (code if code < 8 else code - 16)
+                if not 0 <= value <= self.adc_max:
+                    raise PacketFormatError("delta ADC value outside range")
+                values[i] = value
+        except IndexError:
+            raise PacketFormatError("truncated delta or escape") from None
+
+        remaining = len(codes) - cursor
+        if remaining not in (0, 1) or (remaining == 1 and codes[cursor] != 0):
+            raise PacketFormatError("extra delta data or nonzero padding")
+        return np.asarray(values, dtype=np.uint16)
+
     def _parse_buffer(self, max_frames: Optional[int] = None) -> Tuple[List[np.ndarray], List[int]]:
         """Decode complete packets, keeping a partial tail for the next read."""
         frames = []
@@ -250,32 +327,69 @@ class TactilePacketReader:
             self.sync_bytes_discarded += sync_idx - offset
             offset = sync_idx
 
-            if len(self.rxbuf) - offset < self.packet_size:
+            mode = None
+            payload_size = self.payload_size
+            packet_size = self.packet_size
+            if self.wire_format == "delta4":
+                if len(self.rxbuf) - offset < self.header_size:
+                    break
+                mode, counter, payload_size = struct.unpack_from("<BIH", self.rxbuf, offset + 2)
+                if not (
+                    (mode == 0 and payload_size == self.payload_size)
+                    or (mode == 1 and self.num_values // 2 <= payload_size < self.payload_size)
+                ):
+                    self.format_errors += 1
+                    offset += 1
+                    continue
+                packet_size = self.header_size + payload_size + self.crc_size
+
+            if len(self.rxbuf) - offset < packet_size:
                 break
 
-            packet = bytes(self.rxbuf[offset:offset + self.packet_size])
+            packet = bytes(self.rxbuf[offset:offset + packet_size])
             counter_bytes = packet[2:6]
             payload_start = self.header_size
-            payload_end = self.header_size + self.payload_size
+            payload_end = self.header_size + payload_size
             payload = packet[payload_start:payload_end]
 
             if self.crc_size == 2:
                 crc_rx = struct.unpack("<H", packet[payload_end:payload_end + 2])[0]
-                crc_calc = self.crc16_ccitt_false(counter_bytes + payload)
+                crc_body = packet[2:payload_end] if mode is not None else counter_bytes + payload
+                crc_calc = self.crc16_ccitt_false(crc_body)
                 if crc_rx != crc_calc:
                     self.crc_errors += 1
                     offset += 1
                     continue
 
-            try:
-                values = self._decode_payload(payload)
-            except PacketFormatError:
-                self.format_errors += 1
-                offset += 1
+            if mode == 1 and (
+                self._reference_values is None
+                or counter != ((self._reference_counter + 1) & 0xFFFFFFFF)
+            ):
+                self.reference_misses += 1
+                self._reference_values = self._reference_counter = None
+                offset += packet_size  # CRC-valid packet: do not search inside its payload.
                 continue
 
-            offset += self.packet_size
-            counter = struct.unpack("<I", counter_bytes)[0]
+            try:
+                values = self._decode_delta_payload(payload) if mode == 1 else self._decode_payload(payload)
+            except PacketFormatError:
+                self.format_errors += 1
+                if mode is not None:
+                    self._reference_values = self._reference_counter = None
+                    offset += packet_size
+                else:
+                    offset += 1
+                continue
+
+            offset += packet_size
+            if mode is not None:
+                self._reference_values = values.copy()
+                self._reference_counter = counter
+                self.full_frames += int(mode == 0)
+                self.delta_frames += int(mode == 1)
+                self.packet_bytes += packet_size
+            else:
+                counter = struct.unpack("<I", counter_bytes)[0]
             frames.append(self._values_to_matrix(values))
             counters.append(counter)
             last_valid_end = offset
@@ -310,7 +424,7 @@ class TactilePacketReader:
         try:
             self._read_more(deadline)
         except FrameTimeoutError:
-            if len(self.rxbuf) < self.packet_size:
+            if len(self.rxbuf) < self.min_packet_size:
                 raise
         self.last_batch_rxbuf_bytes = len(self.rxbuf)
         return self._parse_buffer()
@@ -382,7 +496,7 @@ class ContinuousReceiver:
         """Configure acquisition on a caller-owned serial port without starting it.
 
         protocol is "single" by default, or "dual" for complete LEFT/RIGHT
-        pairs. Remaining options, including flip_lr, are passed unchanged to
+        pairs. Remaining options, including wire_format="delta4" and flip_lr, are passed unchanged to
         TactilePacketReader. The caller starts/stops the receiver and closes
         the port after stopping it.
         """

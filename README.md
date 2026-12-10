@@ -112,6 +112,8 @@ rate.
 These results were obtained from a physical sensor measurement and describe
 performance under the tested conditions. The automated tests use simulated
 serial communication and do not independently verify hardware performance.
+These recorded results apply to the single-sensor, 584-byte stream. They do
+not establish sustained dual-sensor/delta4 operation at 1 kHz or zero frame loss.
 
 ## Unified interactive viewer
 
@@ -120,12 +122,21 @@ The new `view_tactile.py` uses `ContinuousReceiver` for acquisition and
 as references until the new application has been validated on hardware.
 
 ```sh
+python view_tactile.py
 python view_tactile.py --port PORT --protocol single
 python view_tactile.py --port PORT --protocol dual --sensor both
 python view_tactile.py --port PORT --protocol dual --sensor right
+python view_tactile.py --port PORT --protocol dual --wire-format delta4
+python view_tactile.py --port PORT --protocol dual --wire-format fixed
 ```
 
-Protocol selection defaults to `single`; `--sensor` applies only to dual mode.
+The viewer defaults to `/dev/cu.usbmodem2077388A45461`, `--protocol dual` and
+`--wire-format delta4`, matching the final compressed firmware. Override
+`--port` if the device path changes. Selecting `--protocol single` defaults to
+`--wire-format fixed` for the original single-sensor firmware. For the original
+fixed-size dual stream, specify `--protocol dual --wire-format fixed`.
+`--sensor` applies only to dual mode. The shared reader API and existing
+measurement scripts retain their single-sensor, fixed-format defaults.
 Keys `1`, `2`, and `3` select LEFT, RIGHT, and BOTH without reopening USB.
 Keys `b`, `r`, `s`, and `q` recalibrate, toggle raw/delta, save, and quit.
 Single mode assigns no physical finger identity. Both dual sensors participate
@@ -153,6 +164,48 @@ Diagnostics distinguish valid received packet/pair rates, preview omissions,
 counter gaps, CRC/format errors, synchronization discards, timeouts and receipt
 age. Headless mode preserves the original protocol-specific calibration policy:
 single mode can calibrate, while dual mode only receives and reports diagnostics.
+
+### Compressed dual stream
+
+The shared receiver supports the STM32 full/delta stream with no version byte
+and one packet counter. The unified viewer selects this format by default;
+direct shared-reader callers select `protocol="dual", wire_format="delta4"`.
+The standalone `read_tactile_threaded.py` and
+`read_tactile_dual_threaded.py` viewers retain their original fixed protocols.
+
+| Offset | Field |
+| --- | --- |
+| 0–1 | Sync `AA 55` |
+| 2 | Mode: 0 full, 1 delta |
+| 3–6 | Current packet counter, uint32 little-endian |
+| 7–8 | Payload length in bytes, uint16 little-endian |
+| 9 onward | Payload, then little-endian CRC-16/CCITT-FALSE |
+
+CRC covers mode, counter, length and payload, excluding sync and CRC itself.
+Full packets contain 1,152 packed-12 payload bytes (1,163 bytes total), in
+complete LEFT-then-RIGHT, column-then-row order. They retain the existing
+two-values-in-three-bytes packing.
+
+Delta packets use high-nibble-first codes: 0–7 represent changes 0 through +7,
+9–15 represent −7 through −1, and 8 introduces three nibbles containing an
+absolute 12-bit ADC value, most significant nibble first. Decode exactly 768
+taxels; an unused final low nibble must be zero. The firmware falls back to a
+full packet when compression is not smaller, so delta payloads are 384–1,151
+bytes and complete packets span 395–1,163 bytes.
+
+A delta references the immediately preceding transmitted packet. Its counter
+must follow the last decoded counter modulo 2^32. On startup, a lost reference
+or malformed delta, the receiver skips dependent deltas until a valid full
+packet arrives. Full packets independently establish a reference, including
+after MCU counter resets. The firmware currently sends recovery full packets
+at least every 100 accepted transmissions.
+
+Every packet is decoded even when the GUI omits its image or acquisition is
+outside a recording interval. Recalibrating the displayed baseline does not
+reset the decoder reference. Diagnostics add decoded full/delta counts,
+reference misses and average decoded packet size; numerical snapshots include
+`wire_format` metadata. Capture rates still need validation on the physical
+device; automated tests use simulated serial input.
 
 ## Current sensor usage
 
@@ -184,6 +237,12 @@ Snapshots default to `tactile_snapshots_iou/`, and mold recordings to
 Replace `SESSION`, `RUN`, and reference paths with existing local inputs.
 Trial analysis accepts an extracted session directory or a ZIP archive.
 
+`analysis/calculate_iou_dice.py` supports **single-sensor, landscape 12x32 PNG
+snapshots only**. Dual-mode PNGs are unsupported, including images showing
+only the selected LEFT or RIGHT sensor: they use rotated panels and different
+headers. Changing `--heatmap-top` does not make them compatible with this
+single-sensor extractor. Do not use dual-mode PNGs as input to this script.
+
 ```sh
 python analysis/calculate_iou_dice.py --root tactile_snapshots_iou \
   --reference-mask /path/to/reference.npy --heatmap-top 0
@@ -204,10 +263,11 @@ python analysis/plot_contact_thesis.py --results thesis_experiments/SESSION \
   --output thesis_experiments/figures/contact_comparison
 ```
 
-The snapshot example uses `--heatmap-top 0` for the current viewer's default
-headerless snapshots. Snapshots saved with `--show_header` have a 40-pixel header
-and require `--heatmap-top 40`. Check historical snapshots for their actual format
-before analysis; do not assume that a collection uses one format.
+The single-sensor snapshot example uses `--heatmap-top 0` for the viewer's
+default headerless single-sensor snapshots. Single-sensor snapshots saved with
+`--show_header` have a 40-pixel header and require `--heatmap-top 40`. Check
+historical snapshots for their actual format before analysis; do not assume
+that a collection uses one format.
 
 Choose a recorded trial for `--trial`. Relative input and output paths resolve
 from the working directory; the snapshot evaluator's default root remains the
@@ -219,7 +279,7 @@ repository's `tactile_snapshots_iou/`. Run any script with `--help` for its opti
 python -m pytest -q tests/
 ```
 
-The suite contains **42 tests and 8 subtests** covering packet decoding, CRC,
+The suite covers packet decoding, CRC,
 orientation, corruption recovery, buffering, frame counters, capture boundaries,
 deadlines, and receiver shutdown. Tests use simulated serial input and need no
 STM32 hardware, serial port, private data, or graphical desktop. They do not

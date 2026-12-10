@@ -31,6 +31,58 @@ def snapshot(protocol, sequence=1, value=100, counter=None):
     )
 
 
+@pytest.mark.parametrize("options,protocol,wire_format", [
+    ([], "dual", "delta4"),
+    (["--wire-format", "delta4"], "dual", "delta4"),
+    (["--wire-format", "fixed"], "dual", "fixed"),
+    (["--protocol", "dual", "--wire-format", "fixed"], "dual", "fixed"),
+    (["--protocol", "single"], "single", "fixed"),
+    (["--protocol", "single", "--wire-format", "fixed"], "single", "fixed"),
+])
+def test_firmware_defaults_and_explicit_legacy_overrides(options, protocol, wire_format):
+    args = viewer.parse_args(options)
+    assert args.protocol == protocol and args.wire_format == wire_format
+    assert args.port == "/dev/cu.usbmodem2077388A45461"
+    with pytest.raises(SystemExit):
+        viewer.parse_args(["--protocol", "single", "--wire-format", "delta4"])
+    with pytest.raises(SystemExit):
+        viewer.parse_args(["--protocol", "dual", "--wire-format", "auto"])
+
+
+def test_delta4_viewer_forwards_format_and_reports_recovery(harness, capsys):
+    harness.receiver.reader.min_packet_size = 395
+    harness.receiver.reader.max_packet_size = 1163
+    harness.inputs.extend([snapshot("dual"), KeyboardInterrupt()])
+    assert viewer.main(["--no_display"]) == 0
+    assert harness.factory_options == [{"protocol": "dual", "wire_format": "delta4"}]
+    assert harness.open_calls[0][0] == ("/dev/cu.usbmodem2077388A45461", 115200)
+    output = capsys.readouterr().out
+    assert "395–1163" in output and "Waiting for a full frame" in output
+    harness.assert_closed()
+
+
+def test_delta4_diagnostics_expose_reference_misses_and_sizes(capsys):
+    args = viewer.parse_args(["--protocol", "dual", "--wire-format", "delta4"])
+    stats = dict(full_frames=1, delta_frames=2, reference_misses=3,
+                 packet_bytes=1953, valid_frames_discarded=3)
+    viewer._print_diagnostics(args, stats, {}, 1.0, 0, 0, None, 10.0)
+    output = capsys.readouterr().out
+    assert "full/delta frames: 1/2" in output
+    assert "reference misses: 3" in output and "651 bytes" in output
+
+
+def test_delta4_snapshot_records_encoding_without_changing_sensor_layout(tmp_path):
+    args = viewer.parse_args([
+        "--protocol", "dual", "--wire-format", "delta4", "--snapshot_dir", str(tmp_path),
+    ])
+    latest = snapshot("dual", value=2500)
+    directory = viewer.save_snapshot(args, latest, np.zeros_like(latest.frame))
+    with np.load(directory / "tactile_data.npz") as saved:
+        assert saved["wire_format"].item() == "delta4"
+        assert saved["protocol"].item() == "dual"
+        assert saved["raw"].shape == (2, 32, 12)
+
+
 class ViewerHarness:
     """A finite sequence of latest snapshots and keyboard events."""
 
@@ -54,7 +106,8 @@ class ViewerHarness:
         )
         self.receiver = SimpleNamespace(
             start=self.start, stop=self.stop, get_latest_frame=self.get_latest_frame,
-            snapshot_stats=self.snapshot_stats, reader=SimpleNamespace(packet_size=584),
+            snapshot_stats=self.snapshot_stats,
+            reader=SimpleNamespace(packet_size=584, min_packet_size=395, max_packet_size=1163),
         )
         monkeypatch.setattr(viewer.serial, "Serial", self.open)
         monkeypatch.setattr(viewer.ContinuousReceiver, "from_serial", self.factory)
@@ -168,7 +221,8 @@ def test_protocol_specific_cli_defaults(protocol, width, directory):
     assert (args.raw_vmin, args.raw_vmax) == (1900.0, 4050.0)
     assert args.signal_vmax == 2100.0
     assert args.display_threshold == 500.0
-    assert viewer.parse_args([]).protocol == "single"
+    assert args.wire_format == ("fixed" if protocol == "single" else "delta4")
+    assert viewer.parse_args([]).protocol == "dual"
 
 
 @pytest.mark.parametrize("sensor", ["left", "right", "both"])
@@ -478,7 +532,7 @@ def test_errors_propagate_and_open_serial_is_always_closed(harness, monkeypatch,
 
         monkeypatch.setattr(viewer, "render_tactile", fail_render)
 
-    args = viewer.parse_args(["--no_baseline", "--display_hz", "0"])
+    args = viewer.parse_args(["--protocol", "single", "--no_baseline", "--display_hz", "0"])
     with pytest.raises(RuntimeError, match=f"{failure_stage} failed"):
         viewer.run_viewer(args)
     assert harness.events.count("close") == 1
@@ -577,7 +631,8 @@ def test_real_acquisition_continues_during_rendering_and_snapshot_saving(
     monkeypatch.setattr(viewer, "render_tactile", rendering)
     monkeypatch.setattr(viewer, "save_snapshot", saving)
     args = viewer.parse_args([
-        "--protocol", protocol, "--baseline_frames", "1", "--display_hz", "0",
+        "--protocol", protocol, "--wire-format", "fixed",
+        "--baseline_frames", "1", "--display_hz", "0",
     ])
     try:
         assert viewer.run_viewer(args) == 0

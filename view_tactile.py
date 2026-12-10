@@ -2,8 +2,11 @@
 """Interactive single/dual viewer using the shared acquisition receiver.
 
 Examples:
+    python view_tactile.py
     python view_tactile.py --port PORT --protocol single
     python view_tactile.py --port PORT --protocol dual --sensor both
+    python view_tactile.py --port PORT --protocol dual --wire-format delta4
+    python view_tactile.py --port PORT --protocol dual --wire-format fixed
 
 The receiver already supplies mirrored row/column arrays. Single frames are
 displayed directly in landscape orientation; dual frames are rotated once
@@ -36,8 +39,10 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default="/dev/cu.usbmodem2077388A45461")
     parser.add_argument("--baud", type=int, default=115200)
-    parser.add_argument("--protocol", choices=("single", "dual"), default="single",
-                        help="Explicit firmware format; approximately 1 kHz single or 540 Hz paired")
+    parser.add_argument("--protocol", choices=("single", "dual"), default="dual",
+                        help="Sensor layout: single or paired LEFT/RIGHT (default: dual)")
+    parser.add_argument("--wire-format", choices=("fixed", "delta4"), default=None,
+                        help="Packet encoding (default: delta4 for dual, fixed for single)")
     parser.add_argument("--sensor", choices=("left", "right", "both"), default=None,
                         help="Dual-mode display selection; defaults to both")
     parser.add_argument("--dynamic", action="store_true", help="Dynamic color range; shared across both dual sensors")
@@ -58,6 +63,10 @@ def parse_args(argv=None):
                         help="Maximum GUI refresh rate; 0 means uncapped (does not change acquisition)")
     args = parser.parse_args(argv)
 
+    if args.wire_format is None:
+        args.wire_format = "delta4" if args.protocol == "dual" else "fixed"
+    if args.wire_format == "delta4" and args.protocol != "dual":
+        parser.error("--wire-format delta4 requires --protocol dual")
     if args.protocol == "single" and args.sensor is not None:
         parser.error("--sensor is only valid with --protocol dual")
     args.sensor = args.sensor or "both"
@@ -131,7 +140,8 @@ def save_snapshot(args, snapshot, baseline, display_fps=0.0, received_fps=0.0):
         baseline=to_scan_orientation(np.asarray(baseline, dtype=np.float32)),
         delta=to_scan_orientation(delta),
         sensor_names=np.array(("SINGLE",) if args.protocol == "single" else ("LEFT", "RIGHT")),
-        protocol=np.array(args.protocol), selected_sensor=np.array(args.sensor),
+        protocol=np.array(args.protocol), wire_format=np.array(args.wire_format),
+        selected_sensor=np.array(args.sensor),
         host_received_at=np.float64(snapshot.host_received_at), sequence=np.uint64(snapshot.sequence),
     )
     return directory
@@ -146,12 +156,22 @@ def _print_diagnostics(args, stats, previous, elapsed, rendered, omitted, latest
     age = (f"{max(0.0, now - latest.host_received_at):.3f} s"
            if latest is not None and latest.host_received_at else "unknown")
     units = "paired Hz" if args.protocol == "dual" else "Hz"
+    compression = ""
+    if args.wire_format == "delta4":
+        decoded = change("full_frames") + change("delta_frames")
+        average_bytes = change("packet_bytes") / decoded if decoded else 0.0
+        compression = (
+            f"full/delta frames: {change('full_frames')}/{change('delta_frames')} | "
+            f"reference misses: {change('reference_misses')} | "
+            f"decoded packet average: {average_bytes:.0f} bytes | "
+        )
     print(
         f"Received: {received_fps:.1f} {units} | displayed: {display_fps:.1f} Hz | "
         f"preview omitted valid frames: {omitted} | "
         f"counter gaps: {change('lifetime_counter_skips')} | "
         f"discontinuities: {change('lifetime_counter_discontinuities')} | "
         f"CRC errors: {change('crc_errors')} | format errors: {change('format_errors')} | "
+        f"{compression}"
         f"sync bytes discarded: {change('sync_bytes_discarded')} | "
         f"serial timeouts: {change('timeouts')} | host receipt age: {age}"
     )
@@ -169,13 +189,22 @@ def run_viewer(args):
         ser.reset_input_buffer()
         if args.protocol == "single":
             ser.reset_output_buffer()
-        receiver = ContinuousReceiver.from_serial(ser, protocol=args.protocol)
+        receiver = ContinuousReceiver.from_serial(
+            ser, protocol=args.protocol, wire_format=args.wire_format,
+        )
         receiver.start()
         if not args.no_display:
             window_attempted = True
             cv2.namedWindow(window, cv2.WINDOW_NORMAL)
 
-        print(f"Listening on {args.port}; protocol={args.protocol}, packet={receiver.reader.packet_size} bytes.")
+        packet_description = (
+            f"{receiver.reader.min_packet_size}–{receiver.reader.max_packet_size}"
+            if args.wire_format == "delta4" else str(receiver.reader.packet_size)
+        )
+        print(f"Listening on {args.port}; protocol={args.protocol}, "
+              f"wire_format={args.wire_format}, packet={packet_description} bytes.")
+        if args.wire_format == "delta4":
+            print("Waiting for a full frame; delta decoding resumes at the next full frame after a lost reference.")
         if args.no_display:
             print("Headless acquisition; press Ctrl+C to stop.")
         else:
