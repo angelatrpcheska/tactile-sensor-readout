@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Measure tactile sensor noise and contact response.
 
-Packet format:
-    AA 55 + uint32 frame_counter + packed 12-bit ADC payload + CRC16-CCITT-FALSE
+Packet formats: single/fixed (historical default), dual/fixed, dual/delta4.
+The shared reader owns CRC checking and compression reference state.
 
 Default orientation matches the read_tactile_threaded.py display:
     firmware [col][row] = 32x12 -> display [row][col] = 12x32 -> left/right flip
@@ -41,6 +41,12 @@ from tactile_reader import (
     discard_fresh_frames,
     capture_frames,
     summarize_capture,
+)
+
+from tactile_experiment import (
+    SENSOR_NAMES, DIAGNOSTIC_KEYS, add_acquisition_arguments, reader_options,
+    validate_acquisition_arguments, phase_diagnostics, print_phase_diagnostics,
+    experiment_metadata,
 )
 
 DEFAULT_PRACTICAL_HIGH_SATURATION = 4050
@@ -102,6 +108,9 @@ def matrix_summary(arr: np.ndarray, prefix: str = "") -> Dict[str, float]:
 
 def compute_capture_matrices(frames: np.ndarray) -> Dict[str, np.ndarray]:
     """Per-taxel statistics; drift is second-half mean minus first-half mean."""
+    if frames.ndim == 4:
+        parts = [compute_capture_matrices(frames[:, index]) for index in range(frames.shape[1])]
+        return {key: np.stack([part[key] for part in parts]) for key in parts[0]}
     # Accumulate in float64: small baseline drift must not be rounded away
     # while summing tens of thousands of ~2000-count samples.
     mean = frames.mean(axis=0, dtype=np.float64)
@@ -127,6 +136,7 @@ def compute_capture_matrices(frames: np.ndarray) -> Dict[str, np.ndarray]:
 
 
 def print_capture_summary(frames: np.ndarray, fps: float, stats: Dict[str, Any]) -> None:
+    print_phase_diagnostics(stats)
     print(f"Requested duration: {stats['requested_duration_s']:.3f} s")
     print(f"Frames captured: {len(frames)}")
     print(f"Measured valid frame rate: {fps:.2f} Hz")
@@ -139,7 +149,7 @@ def print_capture_summary(frames: np.ndarray, fps: float, stats: Dict[str, Any])
     print(f"Counter range: {stats['first_counter']} -> {stats['last_counter']}")
     print(f"Counter discontinuities: {stats['counter_discontinuities']}")
     print(f"Largest counter step: {stats['largest_counter_jump']} | largest missing-counter gap: {stats['largest_missing_counter_gap']}")
-    print(f"STM32 counter span (inclusive): {stats['counter_span_frames']} USB-send attempts")
+    print(f"STM32 counter span (inclusive): {stats['counter_span_frames']} observed packet-counter positions")
     print(f"Valid frame fraction: {stats['valid_frame_fraction']:.6f} ({stats['valid_frame_percent']:.3f}%)")
     print(f"Host valid frames dropped: {stats['host_discarded_valid_frames']}")
     print(f"Pre-capture valid frames discarded: {stats['pre_capture_frames_discarded']}")
@@ -265,6 +275,7 @@ def save_summary_csv(path: Path, summary: Dict[str, Any]) -> None:
     for phase in ("baseline", "touch"):
         if phase in summary:
             for key in (
+                *DIAGNOSTIC_KEYS,
                 "requested_duration_s", "actual_duration_s",
                 "host_capture_start", "host_capture_end",
                 "acquisition_batches", "maximum_frames_in_batch",
@@ -296,7 +307,7 @@ def make_thesis_summary_text(summary: Dict[str, Any]) -> str:
         f"  requested duration: {b['parser_stats']['requested_duration_s']:.3f} s",
         f"  captured frames: {b['frames']} over {b['duration_s']:.3f} s",
         f"  valid frame rate: {b['fps_hz']:.2f} Hz",
-        f"  STM32 counter span (inclusive): {b['parser_stats']['counter_span_frames']} frame attempts",
+        f"  STM32 counter span (inclusive): {b['parser_stats']['counter_span_frames']} observed packet-counter positions",
         f"  valid frame fraction: {b['parser_stats']['valid_frame_fraction']:.6f} ({b['parser_stats']['valid_frame_percent']:.3f}%)",
         f"  counter range: {b['parser_stats']['first_counter']} -> {b['parser_stats']['last_counter']}",
         f"  counter discontinuities: {b['parser_stats']['counter_discontinuities']}, largest step: {b['parser_stats']['largest_counter_jump']}, largest missing gap: {b['parser_stats']['largest_missing_counter_gap']}",
@@ -321,7 +332,7 @@ def make_thesis_summary_text(summary: Dict[str, Any]) -> str:
             f"  requested duration: {t['parser_stats']['requested_duration_s']:.3f} s",
             f"  captured frames: {t['frames']} over {t['duration_s']:.3f} s",
             f"  valid frame rate: {t['fps_hz']:.2f} Hz",
-            f"  STM32 counter span (inclusive): {t['parser_stats']['counter_span_frames']} frame attempts",
+            f"  STM32 counter span (inclusive): {t['parser_stats']['counter_span_frames']} observed packet-counter positions",
             f"  valid frame fraction: {t['parser_stats']['valid_frame_fraction']:.6f} ({t['parser_stats']['valid_frame_percent']:.3f}%)",
             f"  counter range: {t['parser_stats']['first_counter']} -> {t['parser_stats']['last_counter']}",
             f"  counter discontinuities: {t['parser_stats']['counter_discontinuities']}, largest step: {t['parser_stats']['largest_counter_jump']}, largest missing gap: {t['parser_stats']['largest_missing_counter_gap']}",
@@ -339,21 +350,23 @@ def make_thesis_summary_text(summary: Dict[str, Any]) -> str:
 
     lines += [
         "",
+        f"Acquisition: {summary['acquisition']['protocol']}/{summary['acquisition']['wire_format']}; packet range {summary['acquisition']['packet_size_range_bytes']} bytes; evaluated sensor: {summary['evaluated_sensor']}",
         "Thesis note:",
         f"  Acquisition interval: {b['parser_stats']['capture_boundary_policy']}. Host monotonic boundaries do not provide firmware sample timestamps.",
-        "  The STM32 frame counter tracks calls to Tactile_SendFrameUSB() (after successful scans); it cannot detect failed scans.",
+        "  Delta4 counters advance after successful USB submission; zero counter gaps cannot prove every scheduled scan was transmitted. Backward resets and duplicate counters inflate the existing gap diagnostic.",
         "  Use the no-touch baseline for temporal noise and drift. Use the touch/contact part only as a signal demonstration unless the applied force is controlled.",
     ]
     return "\n".join(lines) + "\n"
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Measure tactile sensor noise with packed12+CRC serial packets.")
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Measure single or dual tactile noise with fixed or delta4 serial packets.")
+    add_acquisition_arguments(parser)
     parser.add_argument("--port", required=True, help="Serial port, e.g. /dev/cu.usbmodem2078388A45461")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--rows", type=int, default=DEFAULT_ROWS)
     parser.add_argument("--cols", type=int, default=DEFAULT_COLS)
-    parser.add_argument("--header_size", type=int, default=DEFAULT_HEADER_SIZE)
+    parser.add_argument("--header_size", type=int, default=None)
     parser.add_argument("--crc_size", type=int, default=DEFAULT_CRC_SIZE, choices=[0, 2])
     parser.add_argument("--payload_format", choices=["packed12", "uint16"], default="packed12")
     parser.add_argument("--order", choices=["col-major", "row-major"], default="col-major")
@@ -396,7 +409,135 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--snr_vmin", type=float, default=0.0)
     parser.add_argument("--snr_vmax", type=float, default=20.0)
     parser.add_argument("--save_dynamic_debug", action="store_true", help="Also save dynamic min/max debug heatmaps")
-    return parser.parse_args()
+    return validate_acquisition_arguments(parser, parser.parse_args(argv))
+
+
+def save_noise_report(out_dir, args, reader, receiver, warmup_stats,
+                      baseline_frames, baseline_fps, baseline_stats, baseline,
+                      touch_frames, touch_fps, touch_stats, touch, sensor_name):
+    """Write the historical 2-D report for one sensor; raw recordings live at root."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    high_sat = baseline["mean"] > args.adc_max - args.saturation_margin
+    low_sat = baseline["mean"] < args.saturation_margin
+    practical_high_sat = baseline["mean"] >= args.practical_high_saturation
+    summary = {
+        "trial_name": args.trial_name,
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "notes": args.notes,
+        "script": Path(__file__).name,
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "sensor": {
+            "rows": args.rows,
+            "cols": args.cols,
+            "taxels": args.rows * args.cols,
+            "adc_max": args.adc_max,
+            "saturation_margin_counts": args.saturation_margin,
+            "practical_high_saturation_threshold_counts": args.practical_high_saturation,
+            "saturation_basis": "baseline mean; near_high_saturation uses > adc_max - saturation_margin_counts; near_practical_high_saturation uses >= practical_high_saturation_threshold_counts",
+        },
+        "packet": {
+            "sync_hex": SYNC.hex(" "),
+            "header_size_bytes": reader.header_size,
+            "payload_format": args.payload_format,
+            "payload_size_bytes": reader.payload_size,
+            "crc_size_bytes": args.crc_size,
+            "packet_size_bytes": reader.packet_size,
+            "crc_algorithm": ("CRC16-CCITT-FALSE over mode + counter + length + payload" if reader.wire_format == "delta4" else "CRC16-CCITT-FALSE over frame_counter + payload") if args.crc_size else "none",
+            "order": args.order,
+            "flip_lr_to_match_live_viewer": not args.no_flip_lr,
+        },
+        "acquisition": experiment_metadata(args, reader),
+        "raw_array_shapes": {"baseline_frames": list(baseline_frames.shape),
+                             **({"touch_frames": list(touch_frames.shape)} if touch_frames is not None else {})},
+        "evaluated_sensor": sensor_name,
+        "statistical_definitions": "ddof=0; p2p=max-min; drift=second-half mean minus first-half mean (zero below four frames); signal=touch mean-baseline mean; SNR=abs(signal)/(baseline std+1e-6)",
+        "run_arguments": vars(args),
+        "warmup": warmup_stats,
+        "receiver_lifetime_stats": receiver.snapshot_stats(),
+        "baseline": {
+            "frames": int(len(baseline_frames)),
+            "duration_s": float(baseline_stats["duration_s"]),
+            "fps_hz": float(baseline_fps),
+            "parser_stats": json_safe(baseline_stats),
+            "baseline_mean_counts": matrix_summary(baseline["mean"]),
+            "noise_std_counts": matrix_summary(baseline["std"]),
+            "noise_p2p_counts": matrix_summary(baseline["p2p"]),
+            "drift_counts": matrix_summary(baseline["drift_second_half_minus_first_half"]),
+            "abs_drift_counts": matrix_summary(baseline["abs_drift"]),
+            "near_low_saturation_taxels": int(low_sat.sum()),
+            "near_high_saturation_taxels": int(high_sat.sum()),
+            "near_practical_high_saturation_taxels": int(practical_high_sat.sum()),
+        },
+    }
+
+    if touch is not None and touch_stats is not None:
+        summary["touch"] = {
+            "frames": int(len(touch_frames)),
+            "duration_s": float(touch_stats["duration_s"]),
+            "fps_hz": float(touch_fps),
+            "parser_stats": json_safe(touch_stats),
+            "touch_mean_counts": matrix_summary(touch["mean"]),
+            "delta_counts": matrix_summary(touch["delta"]),
+            "abs_delta_counts": matrix_summary(touch["abs_delta"]),
+            "snr": matrix_summary(touch["snr"]),
+            "reliable_taxels": int(touch["reliable"].sum()),
+            "reliability_rule": {
+                "min_signal_counts": float(args.min_signal_counts),
+                "snr_threshold": float(args.snr_threshold),
+            },
+        }
+
+    summary_json_path = out_dir / "run_summary.json"
+    with open(summary_json_path, "w") as f:
+        json.dump(json_safe(summary), f, indent=2)
+
+    thesis_txt_path = out_dir / "thesis_summary.txt"
+    diagnostics_text = "\n".join(
+        f"{phase} {key}: {summary[phase]['parser_stats'][key]}"
+        for phase in ("baseline", "touch") if phase in summary for key in DIAGNOSTIC_KEYS
+    )
+    thesis_txt_path.write_text(make_thesis_summary_text(summary) + diagnostics_text + "\n", encoding="utf-8")
+
+    summary_csv_path = out_dir / "thesis_summary.csv"
+    save_summary_csv(summary_csv_path, summary)
+
+    per_taxel_csv_path = out_dir / "per_taxel_results.csv"
+    save_per_taxel_csv(
+        per_taxel_csv_path,
+        args.rows,
+        args.cols,
+        baseline,
+        adc_max=args.adc_max,
+        saturation_margin=args.saturation_margin,
+        touch=touch,
+        practical_high_saturation=args.practical_high_saturation,
+    )
+
+    save_heatmap_png(out_dir / "baseline_mean_raw_fixed.png", baseline["mean"], "Baseline mean ADC, fixed scale", "ADC counts", vmin=args.raw_vmin, vmax=args.raw_vmax)
+    save_heatmap_png(out_dir / "baseline_mean_zoom_fixed.png", baseline["mean"], "Baseline mean ADC, zoomed fixed scale", "ADC counts", vmin=args.baseline_zoom_vmin, vmax=args.baseline_zoom_vmax)
+    save_heatmap_png(out_dir / "noise_std_fixed.png", baseline["std"], "No-touch noise standard deviation, fixed scale", "ADC counts", vmin=args.noise_std_vmin, vmax=args.noise_std_vmax)
+    save_heatmap_png(out_dir / "noise_peak_to_peak_fixed.png", baseline["p2p"], "No-touch noise peak-to-peak, fixed scale", "ADC counts", vmin=args.noise_p2p_vmin, vmax=args.noise_p2p_vmax)
+    save_heatmap_png(out_dir / "baseline_abs_drift_fixed.png", baseline["abs_drift"], "Absolute baseline drift, fixed scale", "ADC counts", vmin=args.drift_vmin, vmax=args.drift_vmax)
+    save_heatmap_png(out_dir / "saturation_mask.png", high_sat.astype(float) - low_sat.astype(float), "Saturation mask: high=1, low=-1", "mask", vmin=-1, vmax=1)
+
+    if touch is not None:
+        save_heatmap_png(out_dir / "touch_mean_raw_fixed.png", touch["mean"], "Touch/contact mean ADC, fixed scale", "ADC counts", vmin=args.raw_vmin, vmax=args.raw_vmax)
+        save_heatmap_png(out_dir / "signed_signal_delta_fixed.png", touch["delta"], "Signed signal: touch - baseline, fixed scale", "ADC counts", vmin=-args.signal_vmax, vmax=args.signal_vmax)
+        save_heatmap_png(out_dir / "abs_signal_fixed.png", touch["abs_delta"], "Absolute touch/contact signal, fixed scale", "ADC counts", vmin=args.signal_vmin, vmax=args.signal_vmax)
+        save_heatmap_png(out_dir / "snr_fixed.png", touch["snr"], "Signal-to-noise ratio, fixed scale", "SNR", vmin=args.snr_vmin, vmax=args.snr_vmax)
+        save_heatmap_png(out_dir / "reliable_taxels.png", touch["reliable"].astype(float), "Reliable taxels", "0/1", vmin=0, vmax=1)
+
+    if args.save_dynamic_debug:
+        save_heatmap_png(out_dir / "baseline_mean_dynamic_debug.png", baseline["mean"], "Baseline mean ADC, dynamic debug", "ADC counts")
+        save_heatmap_png(out_dir / "noise_std_dynamic_debug.png", baseline["std"], "No-touch noise std, dynamic debug", "ADC counts")
+        save_heatmap_png(out_dir / "noise_peak_to_peak_dynamic_debug.png", baseline["p2p"], "No-touch noise p2p, dynamic debug", "ADC counts")
+        if touch is not None:
+            save_heatmap_png(out_dir / "touch_mean_dynamic_debug.png", touch["mean"], "Touch/contact mean ADC, dynamic debug", "ADC counts")
+            save_heatmap_png(out_dir / "abs_signal_dynamic_debug.png", touch["abs_delta"], "Absolute signal, dynamic debug", "ADC counts")
+            save_heatmap_png(out_dir / "snr_dynamic_debug.png", touch["snr"], "SNR, dynamic debug", "SNR")
+
+    return summary
 
 
 def main() -> None:
@@ -414,17 +555,7 @@ def main() -> None:
         ser.reset_input_buffer()
         ser.reset_output_buffer()
 
-        reader = TactilePacketReader(
-            ser=ser,
-            rows=args.rows,
-            cols=args.cols,
-            header_size=args.header_size,
-            crc_size=args.crc_size,
-            payload_format=args.payload_format,
-            order=args.order,
-            flip_lr=not args.no_flip_lr,
-            adc_max=args.adc_max,
-        )
+        reader = TactilePacketReader(ser=ser, **reader_options(args))
 
         receiver = ContinuousReceiver(reader)
         receiver.start()
@@ -449,6 +580,7 @@ def main() -> None:
         baseline_frames, baseline_fps, baseline_stats = capture_frames(
             receiver, args.baseline_sec, settling_discarded,
         )
+        baseline_stats = phase_diagnostics(baseline_stats, reader)
         baseline = compute_capture_matrices(baseline_frames)
 
         high_sat = baseline["mean"] > (args.adc_max - args.saturation_margin)
@@ -457,15 +589,16 @@ def main() -> None:
 
         print("\n========== NO-TOUCH BASELINE / NOISE ==========")
         print_capture_summary(baseline_frames, baseline_fps, baseline_stats)
-        print(f"Noise std median: {np.median(baseline['std']):.2f} counts")
-        print(f"Noise std max:    {np.max(baseline['std']):.2f} counts")
-        print(f"Noise p2p median: {np.median(baseline['p2p']):.2f} counts")
-        print(f"Noise p2p max:    {np.max(baseline['p2p']):.2f} counts")
-        print(f"Abs. drift median: {np.median(baseline['abs_drift']):.2f} counts")
-        print(f"Abs. drift max:    {np.max(baseline['abs_drift']):.2f} counts")
-        print(f"Near ADC high saturation, baseline mean > {args.adc_max - args.saturation_margin}: {int(high_sat.sum())} taxels")
-        print(f"Near ADC low saturation, baseline mean < {args.saturation_margin}: {int(low_sat.sum())} taxels")
-        print(f"Near practical high saturation, baseline mean >= {args.practical_high_saturation}: {int(practical_high_sat.sum())} taxels")
+        if args.protocol == "single":
+            print(f"Noise std median: {np.median(baseline['std']):.2f} counts")
+            print(f"Noise std max:    {np.max(baseline['std']):.2f} counts")
+            print(f"Noise p2p median: {np.median(baseline['p2p']):.2f} counts")
+            print(f"Noise p2p max:    {np.max(baseline['p2p']):.2f} counts")
+            print(f"Abs. drift median: {np.median(baseline['abs_drift']):.2f} counts")
+            print(f"Abs. drift max:    {np.max(baseline['abs_drift']):.2f} counts")
+            print(f"Near ADC high saturation, baseline mean > {args.adc_max - args.saturation_margin}: {int(high_sat.sum())} taxels")
+            print(f"Near ADC low saturation, baseline mean < {args.saturation_margin}: {int(low_sat.sum())} taxels")
+            print(f"Near practical high saturation, baseline mean >= {args.practical_high_saturation}: {int(practical_high_sat.sum())} taxels")
         if baseline_stats["counter_skips"] or baseline_stats["crc_errors"] or baseline_stats["format_errors"]:
             print("[WARN] Incomplete/corrupt stream: retain this run for debugging, "
                   "but do not report it as loss-free thesis data.")
@@ -484,6 +617,7 @@ def main() -> None:
             touch_frames, touch_fps, touch_stats = capture_frames(
                 receiver, args.touch_sec, settling_discarded,
             )
+            touch_stats = phase_diagnostics(touch_stats, reader)
             touch_base = compute_capture_matrices(touch_frames)
             delta = touch_base["mean"] - baseline["mean"]
             abs_delta = np.abs(delta)
@@ -493,14 +627,15 @@ def main() -> None:
 
             print("\n========== TOUCH / CONTACT SIGNAL ==========")
             print_capture_summary(touch_frames, touch_fps, touch_stats)
-            print(f"Signal |delta| median: {np.median(abs_delta):.2f} counts")
-            print(f"Signal |delta| max:    {np.max(abs_delta):.2f} counts")
-            print(f"SNR median:            {np.median(snr):.2f}")
-            print(f"SNR max:               {np.max(snr):.2f}")
-            print(f"Reliable taxels:       {int(reliable.sum())} / {args.rows * args.cols}")
-            print("Rule used:")
-            print(f"  reliable if |signal| >= {args.min_signal_counts:.1f} counts")
-            print(f"  and |signal|/noise_std >= {args.snr_threshold:.1f}")
+            if args.protocol == "single":
+                print(f"Signal |delta| median: {np.median(abs_delta):.2f} counts")
+                print(f"Signal |delta| max:    {np.max(abs_delta):.2f} counts")
+                print(f"SNR median:            {np.median(snr):.2f}")
+                print(f"SNR max:               {np.max(snr):.2f}")
+                print(f"Reliable taxels:       {int(reliable.sum())} / {args.rows * args.cols}")
+                print("Rule used:")
+                print(f"  reliable if |signal| >= {args.min_signal_counts:.1f} counts")
+                print(f"  and |signal|/noise_std >= {args.snr_threshold:.1f}")
 
         npz_path = out_dir / "noise_results.npz"
         # Omit absent touch arrays. Saving None produces pickle-backed object
@@ -525,123 +660,28 @@ def main() -> None:
                 "snr": touch["snr"],
                 "reliable": touch["reliable"],
             })
+        archive.update(protocol=np.array(args.protocol), wire_format=np.array(args.wire_format),
+                       sensor_names=np.array(SENSOR_NAMES if args.protocol == "dual" else ("SINGLE",)))
         np.savez_compressed(npz_path, **archive)
 
-        summary = {
-            "trial_name": args.trial_name,
-            "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "notes": args.notes,
-            "script": Path(__file__).name,
-            "python": sys.version.split()[0],
-            "platform": platform.platform(),
-            "sensor": {
-                "rows": args.rows,
-                "cols": args.cols,
-                "taxels": args.rows * args.cols,
-                "adc_max": args.adc_max,
-                "saturation_margin_counts": args.saturation_margin,
-                "practical_high_saturation_threshold_counts": args.practical_high_saturation,
-                "saturation_basis": "baseline mean; near_high_saturation uses > adc_max - saturation_margin_counts; near_practical_high_saturation uses >= practical_high_saturation_threshold_counts",
-            },
-            "packet": {
-                "sync_hex": SYNC.hex(" "),
-                "header_size_bytes": args.header_size,
-                "payload_format": args.payload_format,
-                "payload_size_bytes": reader.payload_size,
-                "crc_size_bytes": args.crc_size,
-                "packet_size_bytes": reader.packet_size,
-                "crc_algorithm": "CRC16-CCITT-FALSE over frame_counter + payload" if args.crc_size else "none",
-                "order": args.order,
-                "flip_lr_to_match_live_viewer": not args.no_flip_lr,
-            },
-            "run_arguments": vars(args),
-            "warmup": warmup_stats,
-            "receiver_lifetime_stats": receiver.snapshot_stats(),
-            "baseline": {
-                "frames": int(len(baseline_frames)),
-                "duration_s": float(baseline_stats["duration_s"]),
-                "fps_hz": float(baseline_fps),
-                "parser_stats": json_safe(baseline_stats),
-                "baseline_mean_counts": matrix_summary(baseline["mean"]),
-                "noise_std_counts": matrix_summary(baseline["std"]),
-                "noise_p2p_counts": matrix_summary(baseline["p2p"]),
-                "drift_counts": matrix_summary(baseline["drift_second_half_minus_first_half"]),
-                "abs_drift_counts": matrix_summary(baseline["abs_drift"]),
-                "near_low_saturation_taxels": int(low_sat.sum()),
-                "near_high_saturation_taxels": int(high_sat.sum()),
-                "near_practical_high_saturation_taxels": int(practical_high_sat.sum()),
-            },
-        }
-
-        if touch is not None and touch_stats is not None:
-            summary["touch"] = {
-                "frames": int(len(touch_frames)),
-                "duration_s": float(touch_stats["duration_s"]),
-                "fps_hz": float(touch_fps),
-                "parser_stats": json_safe(touch_stats),
-                "touch_mean_counts": matrix_summary(touch["mean"]),
-                "delta_counts": matrix_summary(touch["delta"]),
-                "abs_delta_counts": matrix_summary(touch["abs_delta"]),
-                "snr": matrix_summary(touch["snr"]),
-                "reliable_taxels": int(touch["reliable"].sum()),
-                "reliability_rule": {
-                    "min_signal_counts": float(args.min_signal_counts),
-                    "snr_threshold": float(args.snr_threshold),
-                },
-            }
-
-        summary_json_path = out_dir / "run_summary.json"
-        with open(summary_json_path, "w") as f:
-            json.dump(json_safe(summary), f, indent=2)
-
-        thesis_txt_path = out_dir / "thesis_summary.txt"
-        thesis_txt_path.write_text(make_thesis_summary_text(summary), encoding="utf-8")
-
-        summary_csv_path = out_dir / "thesis_summary.csv"
-        save_summary_csv(summary_csv_path, summary)
-
-        per_taxel_csv_path = out_dir / "per_taxel_results.csv"
-        save_per_taxel_csv(
-            per_taxel_csv_path,
-            args.rows,
-            args.cols,
-            baseline,
-            adc_max=args.adc_max,
-            saturation_margin=args.saturation_margin,
-            touch=touch,
-            practical_high_saturation=args.practical_high_saturation,
-        )
-
-        save_heatmap_png(out_dir / "baseline_mean_raw_fixed.png", baseline["mean"], "Baseline mean ADC, fixed scale", "ADC counts", vmin=args.raw_vmin, vmax=args.raw_vmax)
-        save_heatmap_png(out_dir / "baseline_mean_zoom_fixed.png", baseline["mean"], "Baseline mean ADC, zoomed fixed scale", "ADC counts", vmin=args.baseline_zoom_vmin, vmax=args.baseline_zoom_vmax)
-        save_heatmap_png(out_dir / "noise_std_fixed.png", baseline["std"], "No-touch noise standard deviation, fixed scale", "ADC counts", vmin=args.noise_std_vmin, vmax=args.noise_std_vmax)
-        save_heatmap_png(out_dir / "noise_peak_to_peak_fixed.png", baseline["p2p"], "No-touch noise peak-to-peak, fixed scale", "ADC counts", vmin=args.noise_p2p_vmin, vmax=args.noise_p2p_vmax)
-        save_heatmap_png(out_dir / "baseline_abs_drift_fixed.png", baseline["abs_drift"], "Absolute baseline drift, fixed scale", "ADC counts", vmin=args.drift_vmin, vmax=args.drift_vmax)
-        save_heatmap_png(out_dir / "saturation_mask.png", high_sat.astype(float) - low_sat.astype(float), "Saturation mask: high=1, low=-1", "mask", vmin=-1, vmax=1)
-
-        if touch is not None:
-            save_heatmap_png(out_dir / "touch_mean_raw_fixed.png", touch["mean"], "Touch/contact mean ADC, fixed scale", "ADC counts", vmin=args.raw_vmin, vmax=args.raw_vmax)
-            save_heatmap_png(out_dir / "signed_signal_delta_fixed.png", touch["delta"], "Signed signal: touch - baseline, fixed scale", "ADC counts", vmin=-args.signal_vmax, vmax=args.signal_vmax)
-            save_heatmap_png(out_dir / "abs_signal_fixed.png", touch["abs_delta"], "Absolute touch/contact signal, fixed scale", "ADC counts", vmin=args.signal_vmin, vmax=args.signal_vmax)
-            save_heatmap_png(out_dir / "snr_fixed.png", touch["snr"], "Signal-to-noise ratio, fixed scale", "SNR", vmin=args.snr_vmin, vmax=args.snr_vmax)
-            save_heatmap_png(out_dir / "reliable_taxels.png", touch["reliable"].astype(float), "Reliable taxels", "0/1", vmin=0, vmax=1)
-
-        if args.save_dynamic_debug:
-            save_heatmap_png(out_dir / "baseline_mean_dynamic_debug.png", baseline["mean"], "Baseline mean ADC, dynamic debug", "ADC counts")
-            save_heatmap_png(out_dir / "noise_std_dynamic_debug.png", baseline["std"], "No-touch noise std, dynamic debug", "ADC counts")
-            save_heatmap_png(out_dir / "noise_peak_to_peak_dynamic_debug.png", baseline["p2p"], "No-touch noise p2p, dynamic debug", "ADC counts")
-            if touch is not None:
-                save_heatmap_png(out_dir / "touch_mean_dynamic_debug.png", touch["mean"], "Touch/contact mean ADC, dynamic debug", "ADC counts")
-                save_heatmap_png(out_dir / "abs_signal_dynamic_debug.png", touch["abs_delta"], "Absolute signal, dynamic debug", "ADC counts")
-                save_heatmap_png(out_dir / "snr_dynamic_debug.png", touch["snr"], "SNR, dynamic debug", "SNR")
-
-        print("\n========== SAVED ==========")
-        print(f"Folder:       {out_dir}")
-        print(f"Summary JSON: {summary_json_path}")
-        print(f"Thesis TXT:   {thesis_txt_path}")
-        print(f"Summary CSV:  {summary_csv_path}")
-        print(f"Per-taxel CSV:{per_taxel_csv_path}")
-        print(f"Raw NPZ:      {npz_path}")
+        summaries = {}
+        names = SENSOR_NAMES if args.protocol == "dual" else ("SINGLE",)
+        for index, name in enumerate(names):
+            b = {key: value[index] for key, value in baseline.items()} if args.protocol == "dual" else baseline
+            t = ({key: value[index] for key, value in touch.items()} if touch is not None else None) if args.protocol == "dual" else touch
+            destination = out_dir / name if args.protocol == "dual" else out_dir
+            summaries[name] = save_noise_report(
+                destination, args, reader, receiver, warmup_stats,
+                baseline_frames, baseline_fps, baseline_stats, b,
+                touch_frames, touch_fps, touch_stats, t, name,
+            )
+            print(f"{name}: noise std median={np.median(b['std']):.3f}, max={np.max(b['std']):.3f} ADC")
+        if args.protocol == "dual":
+            summary = dict(trial_name=args.trial_name, timestamp=datetime.now().isoformat(timespec="seconds"),
+                           acquisition=experiment_metadata(args, reader), run_arguments=vars(args),
+                           raw_archive="noise_results.npz", sensors=summaries)
+            (out_dir / "run_summary.json").write_text(json.dumps(json_safe(summary), indent=2), encoding="utf-8")
+        print(f"Saved raw recordings: {npz_path}; reports: {out_dir}")
 
     finally:
         if receiver is not None:

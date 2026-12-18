@@ -2,7 +2,8 @@
 # Tactile sensor readout
 
 Acquisition, visualization, and analysis software for a **12 × 32 flexible
-piezoresistive tactile sensor** with 384 sensing elements (taxels). A custom
+piezoresistive tactile sensor** with 384 sensing elements (taxels), including
+paired LEFT/RIGHT acquisition of two matrices. A custom
 STM32 readout system streams tactile measurements over USB serial at
 approximately **1 kHz**, using packed 12-bit ADC samples and CRC-16 validation.
 The Python software provides real-time contact visualization, measurement
@@ -25,7 +26,10 @@ included.
 
 ```text
 .
-├── read_tactile_threaded.py          # Supported live viewer
+├── view_tactile.py                  # Unified single/dual fixed/delta4 viewer
+├── tactile_reader.py                # Shared decoder and continuous receiver
+├── tactile_experiment.py            # Experimental configuration and diagnostics
+├── read_tactile_threaded.py          # Original fixed single-sensor viewer
 ├── check_tactile_noise.py            # Supported measurement receiver
 ├── tactile_mold_experiment.py        # Supported contact experiments
 ├── legacy/                           # Archived original 100 Hz software
@@ -64,11 +68,12 @@ include NumPy, pyserial, OpenCV, Matplotlib, and Pillow.
 
 ## Communication protocol and acquisition frequency
 
-Both protocols begin with `AA 55` and a 32-bit frame counter.
+The fixed-format protocols below begin with `AA 55` and a 32-bit frame counter.
+The dual delta4 format adds mode and length fields, as documented below.
 
 | Implementation | ADC payload | Integrity check | Frame size |
 | --- | --- | --- | --- |
-| Current, supported | 384 packed 12-bit samples | CRC-16/CCITT-FALSE over counter and payload | 584 bytes |
+| Single fixed, supported | 384 packed 12-bit samples | CRC-16/CCITT-FALSE over counter and payload | 584 bytes |
 | Original, archived | 384 little-endian uint16 samples | No CRC | 774 bytes |
 
 The current protocol packs two 12-bit ADC samples into three bytes, reducing
@@ -76,13 +81,13 @@ the frame size from 774 to 584 bytes while adding CRC-16 error detection.
 Together with optimized STM32 firmware, this supports acquisition at
 approximately 1 kHz.
 
-The root-level `read_tactile_threaded.py`, `check_tactile_noise.py`, and
-`tactile_mold_experiment.py` are the current supported implementation for the
-584-byte packed-12-bit + CRC protocol. [`legacy/`](legacy/README.md) preserves
+The root-level `read_tactile_threaded.py` retains the 584-byte single protocol.
+`check_tactile_noise.py` and `tactile_mold_experiment.py` default to that protocol
+and also support dual fixed and delta4 streams through explicit CLI options. [`legacy/`](legacy/README.md) preserves
 earlier software for historical reference and reproducibility. Its original
 774-byte uint16/no-CRC protocol requires the matching older STM32 firmware.
 
-**Acquisition frequency is controlled by the STM32 firmware, not by the Python scripts.** The current firmware operates at approximately 1 kHz using the 584-byte packed-12-bit protocol. The archived 100 Hz scripts require the original STM32 firmware and are incompatible with the current implementation.
+**Acquisition frequency is controlled by the STM32 firmware, not by the Python scripts.** The historical single firmware operated at approximately 1 kHz using the 584-byte packed-12-bit protocol; the current paired firmware targets 1 kHz using delta4. The archived 100 Hz scripts require the original STM32 firmware and are incompatible with the current implementation.
 
 ### Acquisition performance
 
@@ -297,3 +302,214 @@ Raw experimental recordings and generated figures are excluded.
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+## Experimental noise recordings with dual firmware
+
+The existing noise recorder supports `--protocol single|dual` and
+`--wire-format fixed|delta4`. Defaults remain **single/fixed** for historical
+experiments. Headers resolve automatically (6 fixed, 9 delta4); explicit
+`--header_size` remains supported where the selected protocol permits it.
+Invalid combinations fail before opening serial. `--nominal-hz 1000` documents
+an MCU setting supplied by the experimenter; it does not set the sampling rate.
+
+```sh
+# 60-second unloaded characterization of both sensors
+.venv/bin/python check_tactile_noise.py \
+  --port /dev/cu.usbmodem2077388A45461 --protocol dual --wire-format delta4 \
+  --baseline_sec 60 --skip_touch --nominal-hz 1000 \
+  --trial_name dual_unloaded_60s_1khz --out_root thesis_noise
+
+# Baseline followed by stable touch/contact recording
+.venv/bin/python check_tactile_noise.py \
+  --port /dev/cu.usbmodem2077388A45461 --protocol dual --wire-format delta4 \
+  --baseline_sec 60 --touch_sec 10 --nominal-hz 1000 \
+  --trial_name dual_touch --out_root thesis_noise
+
+# Replace RUN with the generated timestamped directory
+.venv/bin/python analysis/plot_tactile_results.py \
+  thesis_noise/RUN/noise_results.npz --sensor left --duration-sec 60 --all --timeseries
+.venv/bin/python analysis/plot_tactile_results.py \
+  thesis_noise/RUN/noise_results.npz --sensor right --duration-sec 60 --all --timeseries
+.venv/bin/python analysis/plot_tactile_results.py \
+  thesis_noise/RUN/noise_results.npz --sensor both --duration-sec 60 --all --timeseries
+```
+
+Dual noise output:
+
+```text
+thesis_noise/TRIAL_TIMESTAMP/
+  noise_results.npz             # Complete paired raw data and statistical maps
+  run_summary.json             # Acquisition metadata and per-sensor summaries
+  LEFT/                        # Historical report filenames, evaluated on LEFT
+    run_summary.json
+    thesis_summary.txt
+    thesis_summary.csv
+    per_taxel_results.csv
+    baseline_mean_raw_fixed.png # Plus existing noise, drift, saturation/touch PNGs
+  RIGHT/                       # Same report files evaluated on RIGHT
+```
+
+NPZ `baseline_frames` and optional `touch_frames` are exact uint16 ADC arrays
+`(N,2,12,32)`. Matching `baseline_counters` and optional `touch_counters` are
+uint32 `(N,)`, one counter per pair. Maps `baseline_mean`, `baseline_median`,
+`noise_std`, `noise_p2p`, `baseline_drift`, `baseline_abs_drift`, and optional
+`touch_mean`, `delta`, `abs_delta`, `snr`, `reliable` have shape `(2,12,32)`.
+Additional non-object metadata arrays are `protocol`, `wire_format`, and
+`sensor_names`. Index 0 is LEFT, index 1 RIGHT. Raw data is stored once at the
+root, without filtering, subtraction, thresholding or clipping.
+
+Single recordings retain `(N,rows,cols)` raw arrays, 2-D maps, and the original
+report filenames at the run root. Experimental coordinates are receiver
+`[row, mirrored_column]`, with no viewer portrait rotation or snapshot scan-order
+conversion. Noise maps and offline comparison plots use common scales across
+LEFT/RIGHT. Offline plotting defaults to both sensors for dual files, with
+separate subdirectories and an additional side-by-side standard-deviation figure.
+Historical single-sensor NPZ files need no sensor option.
+
+Statistics are unchanged: population temporal STD (`ddof=0`), max-minus-min
+peak-to-peak, second-half minus first-half mean drift (zero below four samples),
+touch-minus-baseline mean signal, and `abs(signal)/(baseline_std+1e-6)` SNR.
+Existing saturation/reliability comparisons and fixed recorder scales are retained.
+
+Phase JSON, CSV and text reports include effective received frame rate, CRC and
+format errors, counter gaps/discontinuities, timeouts, synchronization discards,
+host discards, and compression metrics. `packet_bytes` counts successfully decoded
+application packets; average size is `packet_bytes/(full_frames+delta_frames)`
+for delta4. `decoded_bytes_per_second` is application throughput, **not USB bus
+traffic**. `packet_size_reduction_fraction` compares against 1,160 bytes for dual
+fixed packets. For fixed streams, byte totals are derived from valid frame count
+and known packet size; compression-only counters are unavailable (`null` in JSON,
+empty CSV cells), not measured zero. Undefined averages/rates use `null`.
+
+The receiver decodes continuously during prompts, settling and result processing,
+preserving delta references across recording boundaries. Every valid packet in a
+recording window is retained; preview omissions are unrelated to recording losses.
+Timing is host receipt timing, not MCU sampling or physical load-onset timing.
+Delta4 counters advance after successful USB submission: zero counter gaps cannot
+prove every scheduled acquisition was transmitted. Firmware debugger diagnostics
+are needed independently. The pre-existing unsigned counter-gap diagnostic still
+misinterprets backward resets and duplicates; normal uint32 wrap works.
+
+Initial unloaded dual/delta4 hardware observations reported about 1,000 pairs/s,
+about 404 decoded bytes/packet, zero CRC errors, counter gaps and reference misses,
+and no additional pending losses reported by MCU diagnostics during reception.
+These observations do not establish sustained loss-free operation for all loads,
+recording durations or host conditions.
+
+All captures remain in memory. A 60-second dual phase at 1 kHz contains 92.16 MB
+of raw ADC data, plus counters, frame objects, stacking and statistical temporaries.
+Dual noise statistics are evaluated per sensor to limit temporary allocations.
+Processing and saving run outside the receiver thread while decoding continues.
+Long drift recordings can exhaust RAM (one hour raw dual data is 5.53 GB);
+chunked/hour-scale storage is not implemented. Interrupted incomplete recordings
+are not checkpointed. Timestamped run directories protect historical recordings;
+choose separate output paths when regenerating analysis figures.
+
+## Mold experiments: one evaluated sensor, both acquired
+
+Mold acquisition uses the same protocol options and single/fixed defaults as
+noise acquisition. Dual mode **requires** `--sensor left|right`; single mode
+needs no sensor selection and assigns no physical LEFT/RIGHT identity.
+The unselected sensor never participates in means, masks, thresholds, recovery
+statistics, IoU or Dice. Both sensors are still completely decoded and recorded.
+
+```sh
+# LEFT under the mold; record both sensors, evaluate LEFT only
+.venv/bin/python tactile_mold_experiment.py \
+  --port /dev/cu.usbmodem2077388A45461 --protocol dual --wire-format delta4 \
+  --sensor left --mold_id three_stripe --load_g 200 --repeats 10 \
+  --baseline_sec 3 --contact_sec 3 --recovery_sec 3 --threshold 500 \
+  --nominal-hz 1000 --trial_name mold_LEFT --out_root thesis_experiments
+
+# RIGHT under the mold; record both sensors, evaluate RIGHT only
+.venv/bin/python tactile_mold_experiment.py \
+  --port /dev/cu.usbmodem2077388A45461 --protocol dual --wire-format delta4 \
+  --sensor right --mold_id three_stripe --load_g 200 --repeats 10 \
+  --baseline_sec 3 --contact_sec 3 --recovery_sec 3 --threshold 500 \
+  --nominal-hz 1000 --trial_name mold_RIGHT --out_root thesis_experiments
+
+# Numerical evaluation: replace SESSION and the independently aligned reference
+.venv/bin/python analysis/calculate_iou_dice_thesis.py \
+  --data thesis_experiments/SESSION --reference reference_12x32.npy \
+  --threshold 500 --out thesis_experiments/SESSION_reference_results
+.venv/bin/python analysis/analyze_threshold_sensitivity.py \
+  --data thesis_experiments/SESSION --reference reference_12x32.npy \
+  --primary-threshold 500 --out thesis_experiments/SESSION_threshold_analysis \
+  --figures-dir thesis_experiments/SESSION_threshold_figures
+.venv/bin/python analysis/plot_contact_thesis.py \
+  --results thesis_experiments/SESSION --reference reference_12x32.png \
+  --trial 1 --threshold 500 --output thesis_experiments/SESSION_figures/contact
+
+# Historical single/fixed workflows remain valid
+.venv/bin/python check_tactile_noise.py --port PORT \
+  --baseline_sec 60 --skip_touch --out_root thesis_noise
+.venv/bin/python tactile_mold_experiment.py --port PORT \
+  --mold_id three_stripe --load_g 200 --repeats 1
+```
+
+Keep the original baseline → steady contact → unloaded recovery sequence. The
+operator confirms each stable state, followed by the configured settling time.
+Each placement is independent. Use an existing aligned 12×32 reference for the
+selected sensor; the other sensor needs no reference. `--load_g` describes mass,
+not calibrated force. Single/fixed commands require matching historical firmware.
+
+Mold output retains the original directory layout:
+
+```text
+thesis_experiments/TRIAL_TIMESTAMP/
+  session_config.json
+  reference_mask_12x32.npy       # Only when supplied
+  trial_results.csv
+  trial_001/
+    measurements.npz
+    trial_summary.json
+    signal_delta_fixed.png
+    positive_signal_fixed.png
+    binary_contact_mask.png
+  trial_002/                     # Subsequent complete placements
+```
+
+For **dual** acquisition, `baseline_frames`, `contact_frames`, `recovery_frames`
+in `measurements.npz` contain complete raw uint16 `(N,2,12,32)` recordings.
+Corresponding `*_counters` are uint32 `(N,)`. These keys describe acquired data;
+there are no duplicated selected-sensor raw arrays. Select `frames[:,0]` for LEFT
+or `frames[:,1]` for RIGHT when reanalyzing raw data. Historical single acquisition
+retains `(N,12,32)` arrays under the same keys.
+
+Evaluation maps `baseline_mean`, `contact_mean`, `recovery_mean`, `baseline_std`,
+`delta`, `recovery_delta`, and `active_mask` remain **12×32**, referring only to
+the selected sensor. Mean/STD/signed-difference maps are float64; `active_mask`
+and optional `reference_mask` are uint8. Additional scalar NPZ metadata includes
+`selected_sensor` (`LEFT`, `RIGHT`, or `SINGLE`), `protocol`, and `wire_format`.
+JSON records raw dimensions, evaluated sensor/index, acquisition provenance,
+phase diagnostics, timing, load, threshold and run configuration. All archives
+load with `allow_pickle=False`.
+
+The numerical mold analysis commands consume the same 12×32 keys as before.
+New dual trials are labeled, for example, `trial_001_LEFT` in evaluation tables
+and overlays. Contact and threshold figures identify the selected sensor.
+Historical archives without sensor metadata retain their previous trial labels.
+The contact mask still uses signed `mean(contact)-mean(baseline) >= 500` by
+default; recovery is `mean(recovery)-mean(baseline)`. No median replacement,
+absolute-value thresholding, filtering or normalization has been introduced.
+
+The existing empty-mask conventions are deliberately unchanged: mold calculation
+returns `None` for undefined IoU/Dice, numerical thesis evaluation uses NaN,
+snapshot/threshold-sweep evaluation uses 1, and contact plotting can divide by
+zero when both masks are empty. This remains a separate known issue. Dual-viewer
+PNGs remain unsupported by the PNG IoU/Dice extractor; use numerical mold data.
+
+Mold saves after all three phases of each placement. Interrupted partial trials
+are not checkpointed; previously completed trials remain saved. All three raw
+phases are retained in RAM before saving; three 60-second dual phases require
+276.48 MB of raw arrays alone, plus statistical and capture temporaries. Selected
+sensor evaluation uses views and raw uint16 conversion avoids a redundant copy.
+No hour-scale/chunked-storage architecture is included.
+
+A local synthetic test used a simulated 60-second window, 60,000 paired packets,
+production decoding/receiver, per-sensor noise statistics, and NPZ save/load.
+It processed 92.16 MB of raw ADC data in about 2 seconds with approximately
+644 MB peak process RSS including the Python/pytest harness. This used highly
+compressible constant signals; it is not a real-time USB or loaded-sensor
+performance measurement. Allow substantial memory beyond raw array size,
+especially when keeping baseline plus touch or three mold phases.

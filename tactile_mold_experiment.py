@@ -57,11 +57,20 @@ except ImportError as exc:
         f"Underlying error: {exc}"
     )
 
+from tactile_experiment import (
+    DIAGNOSTIC_KEYS, add_acquisition_arguments, validate_acquisition_arguments,
+    reader_options, phase_diagnostics, print_phase_diagnostics, experiment_metadata,
+)
+
 ROWS, COLS = 12, 32
 
 
-def args_parser():
+def args_parser(argv=None):
     p = argparse.ArgumentParser(description="Repeatable three-phase tactile mold measurements")
+    add_acquisition_arguments(p)
+    p.add_argument('--header_size', type=int, default=None)
+    p.add_argument('--sensor', choices=('left', 'right'), default=None,
+                   help='Sensor under the mold; required for dual acquisition')
     p.add_argument('--port', required=True, help='Serial port, e.g. /dev/cu.usbmodem...')
     p.add_argument('--baud', type=int, default=115200, help='USB CDC setting (usually not throughput limiting)')
     p.add_argument('--serial_timeout', type=float, default=0.02)
@@ -82,7 +91,12 @@ def args_parser():
     p.add_argument('--trial_name', default='mold_test')
     p.add_argument('--out_root', default='thesis_experiments')
     p.add_argument('--notes', default='', help='Rigid mount, orientation, mold details, etc.')
-    a = p.parse_args()
+    a = p.parse_args(argv)
+    validate_acquisition_arguments(p, a)
+    if a.protocol == 'dual' and a.sensor is None:
+        p.error('--sensor left|right is required for dual mold acquisition')
+    if a.protocol == 'single' and a.sensor is not None:
+        p.error('--sensor applies only to dual acquisition; single mode has no LEFT/RIGHT identity')
     if a.repeats < 1 or a.warmup_frames < 1:
         p.error('repeats and warmup_frames must be positive')
     if min(a.baseline_sec, a.contact_sec, a.recovery_sec) <= 0 or a.settle_sec < 0:
@@ -115,6 +129,19 @@ def load_reference(path):
     if not np.all(np.isfinite(arr)):
         raise ValueError('Reference mask includes NaN or infinite values')
     return np.asarray(arr > 0, dtype=bool)
+
+
+def select_experiment_sensor(frames, protocol, sensor):
+    """Return a view for evaluation; complete dual raw recordings remain intact."""
+    if protocol == 'single':
+        if frames.ndim != 3 or frames.shape[1:] != (ROWS, COLS):
+            raise ValueError(f'Unexpected single recording shape: {frames.shape}')
+        return frames
+    if protocol != 'dual' or sensor not in ('left', 'right'):
+        raise ValueError('Dual evaluation requires an explicit left/right sensor')
+    if frames.ndim != 4 or frames.shape[1:] != (2, ROWS, COLS):
+        raise ValueError(f'Unexpected dual recording shape: {frames.shape}')
+    return frames[:, 0 if sensor == 'left' else 1]
 
 
 def summary_matrix_stats(arr):
@@ -205,16 +232,18 @@ def record_phase(receiver, name, seconds, settle):
         time.sleep(settle)
     discarded = receiver.snapshot_stats()['valid_frames_discarded'] - before
     frames, fps, stats = capture_frames(receiver, seconds, discarded)
+    stats = phase_diagnostics(stats, receiver.reader)
+    print_phase_diagnostics(stats)
     print(f'    -> {len(frames)} frames / {stats["actual_duration_s"]:.3f} s '
           f'({fps:.2f} Hz), counter skips={stats["counter_skips"]}, '
           f'CRC errors={stats["crc_errors"]}')
     # uint16 stores the 12-bit ADC values exactly.
-    if not np.all((frames >= 0) & (frames <= 4095)):
+    if frames.min() < 0 or frames.max() > 4095:
         raise ValueError('Unexpected ADC values outside 0..4095')
-    return frames.astype(np.uint16), stats
+    return frames.astype(np.uint16, copy=False), stats
 
 
-def save_trial(directory, trial_number, measurements, stats, matrices, metrics, a, reference):
+def save_trial(directory, trial_number, measurements, stats, matrices, metrics, a, reference, acquisition_metadata):
     directory.mkdir(parents=True, exist_ok=False)
     saved = {}
     for phase in ('baseline', 'contact', 'recovery'):
@@ -222,13 +251,21 @@ def save_trial(directory, trial_number, measurements, stats, matrices, metrics, 
         saved[f'{phase}_frames'] = frames
         saved[f'{phase}_counters'] = meta['counters']
     saved.update(matrices)
+    saved.update(selected_sensor=np.array(a.sensor.upper() if a.sensor else 'SINGLE'),
+                 protocol=np.array(a.protocol), wire_format=np.array(a.wire_format))
     if reference is not None:
         saved['reference_mask'] = reference.astype(np.uint8)
     np.savez_compressed(directory/'measurements.npz', **saved)
     metadata = {
         'trial_index':trial_number, 'recorded_at':datetime.now().isoformat(timespec='seconds'),
         'mold_id':a.mold_id, 'load_g':a.load_g, 'notes':a.notes,
+        'selected_sensor':a.sensor.upper() if a.sensor else 'SINGLE',
+        'selected_sensor_index':(0 if a.sensor == 'left' else 1) if a.sensor else None,
+        'acquisition':acquisition_metadata,
+        'raw_array_shapes':{phase:list(frames.shape) for phase,frames in measurements.items()},
+        'evaluation_shape':[ROWS,COLS],
         'sensor_shape':[ROWS,COLS], 'orientation':'rows x columns, left/right flipped to match viewer',
+        'statistical_definitions':'Per-taxel float64 means; baseline population temporal STD ddof=0; signed contact/recovery minus baseline; IoU=intersection/union, Dice=2*intersection/(active+reference); empty denominators remain None.',
         'signal_definition':'mean ADC during stable contact minus mean unloaded ADC before contact',
         'threshold_rule':'signal >= threshold; signed positive response only',
         'timing_note':'Host-timed steady-state intervals, no per-frame MCU timestamps or actuation onset',
@@ -237,12 +274,13 @@ def save_trial(directory, trial_number, measurements, stats, matrices, metrics, 
         'metrics': metrics,
     }
     (directory/'trial_summary.json').write_text(json.dumps(metadata,indent=2), encoding='utf-8')
-    save_figure(directory/'signal_delta_fixed.png', matrices['delta'], 'ADC counts (contact – baseline)',
+    label = f' [{a.sensor.upper()}]' if a.sensor else ''
+    save_figure(directory/'signal_delta_fixed.png', matrices['delta'], 'ADC counts (contact – baseline)' + label,
                 -a.signal_vmax, a.signal_vmax)
     save_figure(directory/'positive_signal_fixed.png', np.maximum(matrices['delta'],0),
-                'Positive ADC response', 0, a.signal_vmax)
+                'Positive ADC response' + label, 0, a.signal_vmax)
     save_figure(directory/'binary_contact_mask.png', matrices['active_mask'],
-                'Activated taxels (0 / 1)', 0, 1)
+                'Activated taxels (0 / 1)' + label, 0, 1)
     print(f'  Saved: {directory}')
 
 
@@ -267,11 +305,15 @@ def main():
     safe_name = re.sub(r'[^A-Za-z0-9_-]', '_', a.trial_name)
     root = Path(a.out_root)/f'{safe_name}_{stamp}'
     root.mkdir(parents=True,exist_ok=False)
+    acquisition_info = experiment_metadata(a, TactilePacketReader(None, **reader_options(a)))
     (root/'session_config.json').write_text(json.dumps({
         'started_at':datetime.now().isoformat(timespec='seconds'),
         'args':vars(a), 'python':sys.version.split()[0], 'platform':platform.platform(),
-        'packet':'AA55 + uint32 counter + 576-byte packed12 payload + CRC16 CCITT-FALSE, 584 bytes',
-        'notes':'All 384 taxels included. Contact onset and removal are NOT sample-aligned.',
+        'acquisition':acquisition_info,
+        'packet':('AA55 + uint32 counter + 576-byte packed12 payload + CRC16 CCITT-FALSE, 584 bytes'
+                  if a.protocol == 'single' else f'{a.protocol}/{a.wire_format}; packet size range {acquisition_info["packet_size_range_bytes"]} bytes'),
+        'selected_sensor':a.sensor.upper() if a.sensor else 'SINGLE',
+        'notes':'Complete raw packets retained; selected-sensor maps include all 384 taxels. Contact onset and removal are NOT sample-aligned.',
     },indent=2), encoding='utf-8')
     if reference is not None:
         np.save(root/'reference_mask_12x32.npy', reference.astype(np.uint8))
@@ -287,10 +329,10 @@ def main():
         ser = serial.Serial(a.port,a.baud,timeout=a.serial_timeout)
         ser.reset_input_buffer()
         ser.reset_output_buffer()
-        receiver = ContinuousReceiver(TactilePacketReader(ser=ser,rows=ROWS,cols=COLS))
+        receiver = ContinuousReceiver(TactilePacketReader(ser=ser, **reader_options(a)))
         receiver.start()
         discard_fresh_frames(receiver,a.warmup_frames,timeout_s=10.0)
-        print('[INFO] Valid packed12+CRC packets received. Warmup complete.')
+        print(f'[INFO] Valid {a.protocol}/{a.wire_format} packets received. Warmup complete. Evaluating {a.sensor or "single sensor"}.')
         for i in range(1,a.repeats+1):
             print(f'\n========== Placement {i}/{a.repeats} ==========')
             measurements = {}
@@ -298,11 +340,13 @@ def main():
             for phase, seconds in (('baseline',a.baseline_sec),('contact',a.contact_sec),('recovery',a.recovery_sec)):
                 measurements[phase],stats[phase] = record_phase(receiver,phase,seconds,a.settle_sec)
             matrices, metrics = calculate_results(
-                measurements['baseline'], measurements['contact'], measurements['recovery'],
+                *(select_experiment_sensor(measurements[phase], a.protocol, a.sensor)
+                  for phase in ('baseline','contact','recovery')),
                 threshold=a.threshold,reference=reference)
-            save_trial(root/f'trial_{i:03d}', i, measurements,stats,matrices,metrics,a,reference)
+            save_trial(root/f'trial_{i:03d}', i, measurements,stats,matrices,metrics,a,reference,acquisition_info)
             row = {
-                'trial':i,'mold_id':a.mold_id,'load_g':a.load_g,'threshold_adc':a.threshold,
+                'trial':i,'selected_sensor':a.sensor.upper() if a.sensor else 'SINGLE',
+                'protocol':a.protocol,'wire_format':a.wire_format,'mold_id':a.mold_id,'load_g':a.load_g,'threshold_adc':a.threshold,
                 'baseline_frames':len(measurements['baseline']),
                 'contact_frames':len(measurements['contact']),
                 'recovery_frames':len(measurements['recovery']),
@@ -319,6 +363,9 @@ def main():
                 'recovery_median_abs_delta_adc':metrics['recovery_median_absolute_change_counts'],
                 'iou':metrics.get('iou',''), 'dice':metrics.get('dice',''),
             }
+            for phase in ('baseline', 'contact', 'recovery'):
+                for key in (*DIAGNOSTIC_KEYS, 'requested_duration_s', 'actual_duration_s'):
+                    row[f'{phase}_{key}'] = stats[phase][key]
             csv_rows.append(row)
             write_session_csv(root,csv_rows)
             print(f'  Activated taxels: {metrics["active_taxels"]}; '

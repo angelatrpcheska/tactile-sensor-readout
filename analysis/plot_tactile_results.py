@@ -44,7 +44,7 @@ def find_npz(path: Path) -> Path:
 
 def read_matrix(data: np.lib.npyio.NpzFile, key: str) -> np.ndarray:
     if key not in data:
-        raise KeyError(f"Missing '{key}' in NPZ. Available keys: {', '.join(data.files)}")
+        raise KeyError(f"Missing '{key}' in NPZ. Available keys: {', '.join(data)}")
     array = np.asarray(data[key], dtype=np.float64)
     if array.ndim != 2:
         raise ValueError(f"Expected 2-D matrix for {key}, got {array.shape}")
@@ -143,9 +143,67 @@ def make_timeseries(data: np.lib.npyio.NpzFile, filename: Path,
     save_figure(fig, filename)
 
 
+def sensor_view(data, index):
+    """Slice only the sensor axis; retain the historical experimental coordinates."""
+    return {key: (value[:, index] if key == "baseline_frames" else value[index])
+            for key, value in data.items()}
+
+
+def make_comparison(std, destination, vmax):
+    fig, axes = plt.subplots(1, 2, figsize=(15, 4.6), layout="constrained")
+    for index, name in enumerate(("LEFT", "RIGHT")):
+        image = axes[index].imshow(std[index], interpolation="nearest", aspect="auto",
+                                   vmin=0, vmax=vmax)
+        axes[index].set(title=name, xlabel="Stolpec", ylabel="Vrstica")
+    fig.colorbar(image, ax=axes, label="Standardni odklon [vrednosti ADC]")
+    save_figure(fig, destination / "standardni_odklon_LEFT_RIGHT.png")
+
+
+def plot_report(npz, args, destination, scales):
+    std = read_matrix(npz, "noise_std")
+    max_std = float(np.nanmax(std))
+    std_vmax = scales["std"]
+    duration_text = f" ({args.duration_sec:g} s)" if args.duration_sec else ""
+    make_heatmap(std, destination / "standardni_odklon.png",
+                 "Časovni standardni odklon brez obremenitve" + duration_text,
+                 "Standardni odklon [vrednosti ADC]", 0.0, std_vmax, show_title=not args.no_title)
+    print(f"STD median: {np.nanmedian(std):.3f} ADC; max: {max_std:.3f} ADC; display scale: 0–{std_vmax:g}")
+
+    if args.all:
+        mean = read_matrix(npz, "baseline_mean")
+        p2p = read_matrix(npz, "noise_p2p")
+        drift = read_matrix(npz, "baseline_abs_drift")
+        low, high = scales["mean"]
+        make_heatmap(mean, destination / "povprecna_izhodiscna_vrednost_adc.png",
+                     "Povprečna izhodiščna vrednost (celotni razpon ADC)",
+                     "Povprečna vrednost [vrednosti ADC]", 0, args.adc_max, show_title=not args.no_title)
+        make_heatmap(mean, destination / "povprecna_izhodiscna_vrednost_povecava.png",
+                     "Povprečna izhodiščna vrednost (povečava)",
+                     "Povprečna vrednost [vrednosti ADC]", low, max(high, low + 20),
+                     show_title=not args.no_title)
+        make_heatmap(p2p, destination / "razpon_najmanj_najvec.png",
+                     "Razlika med največjo in najmanjšo vrednostjo",
+                     "Razpon signala [vrednosti ADC]", 0,
+                     scales["p2p"],
+                     show_title=not args.no_title)
+        make_heatmap(drift, destination / "absolutna_sprememba_izhodiscnega_signala.png",
+                     "Absolutna sprememba povprečja med polovicama meritve",
+                     "|Razlika povprečij| [vrednosti ADC]", 0,
+                     scales["drift"],
+                     show_title=not args.no_title)
+        make_saturation_mask(mean, destination / "maska_nasicenja_adc.png",
+                             args.adc_max, args.saturation_margin,
+                             show_title=not args.no_title)
+    if args.timeseries:
+        make_timeseries(npz, destination / "casovni_potek_sosednjih_takslov.png",
+                        args.duration_sec, show_title=not args.no_title)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Plot saved tactile measurements without recording again.")
     parser.add_argument("results", type=Path, help="Path to noise_results.npz or its containing folder")
+    parser.add_argument("--sensor", choices=("left", "right", "both"), default=None,
+                        help="Dual sensor selection; default: both, with separate figures and STD comparison")
     parser.add_argument("--out-dir", type=Path, default=None,
                         help="Output directory (default: thesis_figures next to NPZ)")
     parser.add_argument("--duration-sec", type=float, default=None,
@@ -179,45 +237,34 @@ def main():
     destination.mkdir(parents=True, exist_ok=True)
     print(f"Reading existing results: {source}")
     print("No new sensor measurements will be performed.")
-    with np.load(source, allow_pickle=False) as npz:
-        std = read_matrix(npz, "noise_std")
-        max_std = float(np.nanmax(std))
-        std_vmax = max(args.std_vmax, top_rounded(max_std, 5.0, 5.0))
-        duration_text = f" ({args.duration_sec:g} s)" if args.duration_sec else ""
-        make_heatmap(std, destination / "standardni_odklon.png",
-                     "Časovni standardni odklon brez obremenitve" + duration_text,
-                     "Standardni odklon [vrednosti ADC]", 0.0, std_vmax, show_title=not args.no_title)
-        print(f"STD median: {np.nanmedian(std):.3f} ADC; max: {max_std:.3f} ADC; display scale: 0–{std_vmax:g}")
-
-        if args.all:
-            mean = read_matrix(npz, "baseline_mean")
-            p2p = read_matrix(npz, "noise_p2p")
-            drift = read_matrix(npz, "baseline_abs_drift")
-            low = math.floor(float(np.nanmin(mean)) / 20) * 20
-            high = math.ceil(float(np.nanmax(mean)) / 20) * 20
-            make_heatmap(mean, destination / "povprecna_izhodiscna_vrednost_adc.png",
-                         "Povprečna izhodiščna vrednost (celotni razpon ADC)",
-                         "Povprečna vrednost [vrednosti ADC]", 0, args.adc_max, show_title=not args.no_title)
-            make_heatmap(mean, destination / "povprecna_izhodiscna_vrednost_povecava.png",
-                         "Povprečna izhodiščna vrednost (povečava)",
-                         "Povprečna vrednost [vrednosti ADC]", low, max(high, low + 20),
-                         show_title=not args.no_title)
-            make_heatmap(p2p, destination / "razpon_najmanj_najvec.png",
-                         "Razlika med največjo in najmanjšo vrednostjo",
-                         "Razpon signala [vrednosti ADC]", 0,
-                         top_rounded(float(np.nanmax(p2p)), 10, 10),
-                         show_title=not args.no_title)
-            make_heatmap(drift, destination / "absolutna_sprememba_izhodiscnega_signala.png",
-                         "Absolutna sprememba povprečja med polovicama meritve",
-                         "|Razlika povprečij| [vrednosti ADC]", 0,
-                         top_rounded(float(np.nanmax(drift)), 1, 1),
-                         show_title=not args.no_title)
-            make_saturation_mask(mean, destination / "maska_nasicenja_adc.png",
-                                 args.adc_max, args.saturation_margin,
-                                 show_title=not args.no_title)
-        if args.timeseries:
-            make_timeseries(npz, destination / "casovni_potek_sosednjih_takslov.png",
-                            args.duration_sec, show_title=not args.no_title)
+    with np.load(source, allow_pickle=False) as archive:
+        data = {key: archive[key] for key in ("noise_std", "baseline_mean", "noise_p2p", "baseline_abs_drift")
+                if key in archive}
+        if args.timeseries and "baseline_frames" in archive:
+            data["baseline_frames"] = archive["baseline_frames"]
+    dual = data["noise_std"].ndim == 3
+    if dual and data["noise_std"].shape != (2, 12, 32):
+        parser.error("Expected dual statistical maps of shape (2,12,32)")
+    if not dual and args.sensor in ("left", "right"):
+        parser.error("LEFT/RIGHT selection requires a dual recording")
+    scales = dict(std=max(args.std_vmax, top_rounded(float(np.nanmax(data["noise_std"])), 5, 5)))
+    if args.all:
+        scales.update(mean=(math.floor(float(np.nanmin(data["baseline_mean"])) / 20) * 20,
+                            math.ceil(float(np.nanmax(data["baseline_mean"])) / 20) * 20),
+                      p2p=top_rounded(float(np.nanmax(data["noise_p2p"])), 10, 10),
+                      drift=top_rounded(float(np.nanmax(data["baseline_abs_drift"])), 1, 1))
+    if dual:
+        indices = {"left": (0,), "right": (1,), "both": (0, 1)}[args.sensor or "both"]
+        for index in indices:
+            name = ("LEFT", "RIGHT")[index]
+            target = destination / name
+            target.mkdir(parents=True, exist_ok=True)
+            print(f"Sensor: {name}")
+            plot_report(sensor_view(data, index), args, target, scales)
+        if len(indices) == 2:
+            make_comparison(data["noise_std"], destination, scales["std"])
+    else:
+        plot_report(data, args, destination, scales)
     print(f"\nFigures available in: {destination}")
 
 

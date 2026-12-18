@@ -23,6 +23,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+try:
+    from .tactile_trial_metadata import trial_label, sensor_caption
+except ImportError:  # Direct execution from the repository root.
+    from tactile_trial_metadata import trial_label, sensor_caption
+
 ROWS, COLS = 12, 32
 
 
@@ -57,7 +62,7 @@ def iter_trials(path: Path):
             raise FileNotFoundError(f'No trial_*/measurements.npz under {path}')
         for file in files:
             with np.load(file, allow_pickle=False) as z:
-                yield file.parent.name, np.array(z['delta'], dtype=np.float64), np.array(z['active_mask'], dtype=bool)
+                yield trial_label(file.parent.name, z), np.array(z['delta'], dtype=np.float64), np.array(z['active_mask'], dtype=bool)
     elif path.is_file() and path.suffix.lower() == '.zip':
         with zipfile.ZipFile(path) as zf:
             members = sorted(n for n in zf.namelist() if n.endswith('/measurements.npz') and '/trial_' in n)
@@ -65,7 +70,7 @@ def iter_trials(path: Path):
                 raise FileNotFoundError('No trial_*/measurements.npz in ZIP')
             for member in members:
                 with np.load(io.BytesIO(zf.read(member)), allow_pickle=False) as z:
-                    yield member.split('/')[-2], np.array(z['delta'], dtype=np.float64), np.array(z['active_mask'], dtype=bool)
+                    yield trial_label(member.split('/')[-2], z), np.array(z['delta'], dtype=np.float64), np.array(z['active_mask'], dtype=bool)
     else:
         raise FileNotFoundError(f'Experiment folder or ZIP not found: {path}')
 
@@ -109,6 +114,7 @@ def main():
         raise FileExistsError(f'Output folder is nonempty: {args.out}. Use a new folder to preserve past results.')
     args.out.mkdir(parents=True, exist_ok=True)
 
+    selected_sensor_note = sensor_caption([trial[0] for trial in trials])
     per_trial = []
     summary = []
     for threshold in thresholds:
@@ -161,6 +167,8 @@ def main():
     with plt.rc_context({'text.usetex': False}):
         fig, ax = plt.subplots(figsize=(11, 4.6), layout='constrained', facecolor='white')
         ax.set_facecolor('white')
+        if selected_sensor_note:
+            fig.suptitle(selected_sensor_note)
         for metric, sd, label, color in [
                 ('mean_IoU', 'sd_IoU', 'IoU', '#1f77b4'),
                 ('mean_Dice', 'sd_Dice', 'Dice', '#ff7f0e')]:
@@ -186,6 +194,8 @@ def main():
         plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(11, 4.6), layout='constrained', facecolor='white')
+    if selected_sensor_note:
+        fig.suptitle(selected_sensor_note)
     active = np.array([r['mean_active_taxels'] for r in summary])
     sdactive = np.array([r['sd_active_taxels'] for r in summary])
     line, = ax.plot(x, active, linewidth=1.0, label='Zaznano kontaktno območje')
@@ -198,7 +208,7 @@ def main():
     fig.savefig(args.out / 'threshold_active_taxels.png', dpi=300, bbox_inches='tight')
     plt.close(fig)
 
-    info = {'experiment':str(args.data), 'reference':str(args.reference),
+    info = {'selected_sensor_note':selected_sensor_note, 'experiment':str(args.data), 'reference':str(args.reference),
             'reference_active_taxels':int(reference.sum()), 'num_independent_placements':len(trials),
             'baseline_subtraction':'delta = mean(contact ADC) - mean(baseline ADC)',
             'primary_threshold_adc':args.primary_threshold,

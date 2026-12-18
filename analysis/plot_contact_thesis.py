@@ -24,6 +24,12 @@ from matplotlib.patches import Patch
 from PIL import Image
 
 
+try:
+    from .tactile_trial_metadata import selected_sensor
+except ImportError:
+    from tactile_trial_metadata import selected_sensor
+
+
 def load_reference(path: Path) -> np.ndarray:
     # White cell centres encode active taxels in a uniformly scaled 12x32 grid.
     rgb = np.asarray(Image.open(path).convert('RGB'))
@@ -38,7 +44,7 @@ def load_reference(path: Path) -> np.ndarray:
     return mask
 
 
-def load_delta(results: Path, trial: int) -> np.ndarray:
+def load_delta(results: Path, trial: int, *, with_sensor=False):
     target = f'trial_{trial:03d}/measurements.npz'
     if results.is_dir():
         matches = list(results.rglob(target))
@@ -53,9 +59,10 @@ def load_delta(results: Path, trial: int) -> np.ndarray:
             data = np.load(io.BytesIO(archive.read(matches[0])), allow_pickle=False)
     with data:
         delta = np.asarray(data['delta'], dtype=np.float64)
+        sensor = selected_sensor(data)
     if delta.shape != (12, 32):
         raise ValueError(f'Expected 12x32 delta, got {delta.shape}')
-    return delta
+    return (delta, sensor) if with_sensor else delta
 
 
 def configure_grid(ax, left=False):
@@ -73,7 +80,7 @@ def configure_grid(ax, left=False):
     ax.tick_params(length=3, pad=3)
 
 
-def plot(ref, delta, threshold, trial, output):
+def plot(ref, delta, threshold, trial, output, sensor=None):
     plt.rcParams.update({
         'font.family': 'DejaVu Sans',
         'font.size': 16,
@@ -98,6 +105,8 @@ def plot(ref, delta, threshold, trial, output):
     comparison[ref & ~detected] = 3
 
     fig = plt.figure(figsize=(12.8, 7.2), facecolor='white')
+    if sensor in ('LEFT', 'RIGHT'):
+        fig.suptitle(f'Selected sensor: {sensor}', y=0.98)
     positions = [
         (0.075, 0.57, 0.362, 0.30),
         (0.532, 0.57, 0.362, 0.30),
@@ -160,8 +169,8 @@ def main():
     ap.add_argument('--output', type=Path, default=Path('primerjava_kontaktnega_odziva'))
     args = ap.parse_args()
     ref = load_reference(args.reference)
-    delta = load_delta(args.results, args.trial)
-    plot(ref, delta, args.threshold, args.trial, args.output)
+    delta, sensor = load_delta(args.results, args.trial, with_sensor=True)
+    plot(ref, delta, args.threshold, args.trial, args.output, sensor=sensor)
 
 
 if __name__ == '__main__':

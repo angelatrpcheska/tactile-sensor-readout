@@ -30,6 +30,11 @@ from pathlib import Path
 
 import numpy as np
 
+try:
+    from .tactile_trial_metadata import trial_label, sensor_caption
+except ImportError:  # Direct execution from the repository root.
+    from tactile_trial_metadata import trial_label, sensor_caption
+
 ROWS, COLS = 12, 32
 PITCH_MM = 2.0
 MOLD_WIDTH_MM, MOLD_HEIGHT_MM = 65.0, 26.0
@@ -118,13 +123,13 @@ def read_trials(path: Path):
             if not files: raise FileNotFoundError('No trial_*/measurements.npz inside ZIP')
             for name in files:
                 with np.load(io.BytesIO(archive.read(name)),allow_pickle=False) as z:
-                    yield name.rsplit('/',2)[-2],z['active_mask'].copy(),z['delta'].copy()
+                    yield trial_label(name.rsplit('/',2)[-2], z),z['active_mask'].copy(),z['delta'].copy()
     elif path.is_dir():
         files=sorted(path.glob('trial_*/measurements.npz'))
         if not files: raise FileNotFoundError('No trial_*/measurements.npz under directory')
         for f in files:
             with np.load(f,allow_pickle=False) as z:
-                yield f.parent.name,z['active_mask'].copy(),z['delta'].copy()
+                yield trial_label(f.parent.name, z),z['active_mask'].copy(),z['delta'].copy()
     else:
         raise FileNotFoundError(f'Not a ZIP or extracted session directory: {path}')
 
@@ -209,7 +214,7 @@ def main():
     with (a.out/'reference_iou_dice_by_trial.csv').open('w',newline='') as f:
         writer=csv.DictWriter(f,fieldnames=list(results[0]));writer.writeheader();writer.writerows(results)
     xs=np.array([x['IoU'] for x in results]);ys=np.array([x['Dice'] for x in results]);
-    summary={'reference_source':refsource,'reference_taxels':int(ref.sum()),'previous_ERK_reference_taxels':a.expected_reference_taxels,
+    summary={'selected_sensor_note':sensor_caption([x['trial'] for x in results]),'reference_source':refsource,'reference_taxels':int(ref.sum()),'previous_ERK_reference_taxels':a.expected_reference_taxels,
              'reference_matches_ERK_count':bool(ref.sum()==a.expected_reference_taxels),
              'reference_transform':{'flip_ud':a.flip_ud,'flip_lr':a.flip_lr,'row_shift':a.row_shift,'col_shift':a.col_shift},
              'mask_rule':f'contact_delta >= {a.threshold} ADC counts',

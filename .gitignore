@@ -23,6 +23,7 @@ thesis_experiments/
 /figures/
 /outputs/
 *_results/
+validation/
 
 # Measurement arrays, tables, and generated reports
 *.npy
